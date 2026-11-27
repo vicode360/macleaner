@@ -53,6 +53,7 @@ export interface CleanedPathItem {
 
 export interface DevPanelDeps {
   container: HTMLElement;
+  isVisible: () => boolean;
   getLanguage: () => AppLanguage;
   isGlobalBusy: () => boolean;
   requestConfirm: (req: DevConfirmRequest) => void;
@@ -65,6 +66,7 @@ export interface DevPanelDeps {
 
 export interface DevPanelController {
   activate: () => void;
+  deactivate: () => void;
   render: () => void;
   isBusy: () => boolean;
   isScanning: () => boolean;
@@ -161,7 +163,7 @@ export function createDevPanel(deps: DevPanelDeps): DevPanelController {
 
   function notify(originSub?: DevSubTab): void {
     deps.onStateChange();
-    if (!deps.container.hidden && (!originSub || originSub === devState.activeSubTab)) {
+    if (deps.isVisible() && (!originSub || originSub === devState.activeSubTab)) {
       render();
     }
   }
@@ -1611,8 +1613,15 @@ export function createDevPanel(deps: DevPanelDeps): DevPanelController {
     ensureSubTabLoaded(devState.activeSubTab, false);
   }
 
+  function deactivate(): void {
+    if (!isBusy() && !deps.isGlobalBusy()) {
+      deps.clearConfirm();
+    }
+  }
+
   return {
     activate,
+    deactivate,
     render,
     isBusy,
     isScanning,

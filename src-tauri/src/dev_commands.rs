@@ -52,50 +52,73 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
+fn decrement_suppress_hide(popover: &crate::PopoverState) {
+    let _ = popover
+        .suppress_hide
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            Some(v.saturating_sub(1))
+        });
+}
+
 struct SuppressHideGuard {
     app: tauri::AppHandle,
-    lowered_always_on_top: bool,
+    acquired: bool,
 }
 
 impl SuppressHideGuard {
     fn acquire(app: &tauri::AppHandle) -> Self {
-        if let Some(popover) = app.try_state::<crate::PopoverState>() {
+        let acquired = if let Some(popover) = app.try_state::<crate::PopoverState>() {
             popover.suppress_hide.fetch_add(1, Ordering::AcqRel);
-        }
-        let lowered_always_on_top = app
-            .get_webview_window(crate::MAIN_WINDOW_LABEL)
-            .is_some_and(|window| {
-                let was_on_top = window.is_always_on_top().unwrap_or(true);
-                if was_on_top {
-                    let _ = window.set_always_on_top(false);
-                }
-                was_on_top
-            });
+            true
+        } else {
+            false
+        };
+        let app_for_main = app.clone();
+        let _ = app.run_on_main_thread(move || {
+            if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+                let _ = window.set_always_on_top(false);
+            }
+        });
         Self {
             app: app.clone(),
-            lowered_always_on_top,
+            acquired,
         }
     }
 }
 
 impl Drop for SuppressHideGuard {
     fn drop(&mut self) {
-        if let Some(window) = self.app.get_webview_window(crate::MAIN_WINDOW_LABEL) {
-            if self.lowered_always_on_top {
-                let _ = window.set_always_on_top(true);
-            }
-            let _ = window.show();
-            let _ = window.set_focus();
+        if !self.acquired {
+            return;
         }
-        if let Some(popover) = self.app.try_state::<crate::PopoverState>() {
-            popover.suppress_hide.fetch_sub(1, Ordering::AcqRel);
+        let app_for_main = self.app.clone();
+        if self
+            .app
+            .run_on_main_thread(move || {
+                if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+                    let _ = window.set_always_on_top(true);
+                    let _ = window.show();
+                    let _ = window.set_focus();
+                }
+                if let Some(popover) = app_for_main.try_state::<crate::PopoverState>() {
+                    decrement_suppress_hide(&popover);
+                }
+            })
+            .is_err()
+        {
+            if let Some(popover) = self.app.try_state::<crate::PopoverState>() {
+                decrement_suppress_hide(&popover);
+            }
         }
     }
 }
 
 fn current_effective_roots(state: &AppState) -> Vec<String> {
     let (configured, initialized) = {
-        let cfg = state.ai_config.lock().expect("ai_config lock poisoned");
+        let cfg = state
+            .ai_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (cfg.dev_project_roots.clone(), cfg.dev_roots_initialized)
     };
     effective_roots(&configured, initialized, &state.rules)
@@ -105,7 +128,10 @@ fn update_dev_roots<F>(state: &AppState, mutate: F) -> Result<Vec<String>, AppEr
 where
     F: FnOnce(&mut Vec<String>),
 {
-    let mut guard = state.ai_config.lock().expect("ai_config lock poisoned");
+    let mut guard = state
+        .ai_config
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut roots = effective_roots(
         &guard.dev_project_roots,
         guard.dev_roots_initialized,
@@ -186,11 +212,15 @@ fn reconcile_removed_paths(state: &AppState, removed_paths: &[String], fallback_
     if removed_paths.is_empty() {
         return;
     }
-    let mut last_sizes = state.last_sizes.lock().expect("last_sizes lock poisoned");
+    state.scan_epoch.fetch_add(1, Ordering::AcqRel);
+    let mut last_sizes = state
+        .last_sizes
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut dev_last_sizes = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned");
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     reconcile_size_maps(
         &mut last_sizes,
         &mut dev_last_sizes,
@@ -293,7 +323,7 @@ pub async fn scan_dev_projects(state: State<'_, AppState>) -> Result<DevProjects
     let ignored_paths = state
         .ai_config
         .lock()
-        .expect("ai_config lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ignored_paths
         .clone();
     let rules = Arc::clone(&state.rules);
@@ -308,7 +338,7 @@ pub async fn scan_dev_projects(state: State<'_, AppState>) -> Result<DevProjects
         let mut sizes = state
             .dev_last_sizes
             .lock()
-            .expect("dev_last_sizes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for project in &report.projects {
             for artifact in &project.artifacts {
                 sizes.insert(artifact.path.clone(), artifact.size_bytes);
@@ -330,7 +360,7 @@ pub async fn trash_dev_project_artifacts(
     let known_sizes = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
 
     let result = tauri::async_runtime::spawn_blocking(move || {
@@ -357,7 +387,7 @@ pub async fn inspect_xcode(state: State<'_, AppState>) -> Result<XcodeReport, Ap
         let mut sizes = state
             .dev_last_sizes
             .lock()
-            .expect("dev_last_sizes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for area in &report.areas {
             sizes.insert(area.path.clone(), area.size_bytes);
         }
@@ -386,7 +416,7 @@ pub async fn trash_xcode_items(
     let known_sizes = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .clone();
 
     let paths_for_reconcile = paths.clone();
@@ -423,7 +453,7 @@ pub async fn delete_unavailable_simulators(
     let known_bytes = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(XCODE_UNAVAILABLE_SIZE_KEY)
         .unwrap_or(0);
 
@@ -450,7 +480,7 @@ pub async fn delete_simulator_runtime(
     let known_bytes = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .remove(&format!("{XCODE_RUNTIME_SIZE_PREFIX}{identifier}"))
         .unwrap_or(0);
 
@@ -495,7 +525,7 @@ pub async fn inspect_dev_toolchains(
         let mut sizes = state
             .dev_last_sizes
             .lock()
-            .expect("dev_last_sizes lock poisoned");
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for item in &report.caches {
             sizes.insert(item.path.clone(), item.size_bytes);
         }
@@ -514,7 +544,7 @@ pub async fn trash_dev_toolchain_cache(
     let known_size = state
         .dev_last_sizes
         .lock()
-        .expect("dev_last_sizes lock poisoned")
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&path)
         .copied();
     let path_for_reconcile = path.clone();
@@ -607,5 +637,20 @@ mod tests {
         assert!(AtomicFlagGuard::try_acquire(&flag).is_none());
         drop(first);
         assert!(AtomicFlagGuard::try_acquire(&flag).is_some());
+    }
+
+    #[test]
+    fn decrement_suppress_hide_saturates_without_underflow() {
+        let popover = crate::PopoverState::default();
+        popover.suppress_hide.store(2, Ordering::Release);
+
+        decrement_suppress_hide(&popover);
+        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 1);
+
+        decrement_suppress_hide(&popover);
+        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 0);
+
+        decrement_suppress_hide(&popover);
+        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 0);
     }
 }

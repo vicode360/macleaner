@@ -4,6 +4,8 @@ export type AiProvider = "ollama" | "externalApi" | "disabled";
 
 export type AppLanguage = "pt-br" | "en" | "es";
 
+export type StorageCategoryKey = "developer" | "orphan" | "browser" | "ai" | "apps" | "other";
+
 export interface DiskHealth {
   volumeName: string;
   totalBytes: number;
@@ -46,6 +48,7 @@ export interface ScanItem {
   subitems: ScanSubItem[];
   cleanableBytes: number;
   topExtensions: ExtensionStat[];
+  isOrphanApp: boolean;
 }
 
 export interface ScanSummary {
@@ -56,6 +59,14 @@ export interface ScanSummary {
   skippedPermissionCount: number;
   durationMs: number;
   aiAvailable: boolean;
+  deduplicatedHardlinks: number;
+  hardlinkSavedBytes: number;
+}
+
+export interface AiRefineResult {
+  aiAvailable: boolean;
+  updatedItems: ScanItem[];
+  model: string | null;
 }
 
 export interface AiConfig {
@@ -70,6 +81,7 @@ export interface AiConfig {
   timeoutMs: number;
   ignoredPaths: string[];
   lowDiskAlertEnabled: boolean;
+  devToolsEnabled: boolean;
   devProjectRoots?: string[];
   devRootsInitialized?: boolean;
 }

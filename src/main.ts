@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUpCircle,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   Code2,
   Cpu,
@@ -14,9 +15,11 @@ import {
   History,
   RefreshCw,
   ScanSearch,
+  Search,
   SlidersHorizontal,
   Sparkles,
   Trash2,
+  X,
   createElement,
   type IconNode,
 } from "lucide";
@@ -30,9 +33,11 @@ import {
   formatSnapshotTimestamp,
   getCopy,
 } from "./i18n";
+import { createStorageBreakdownCard, getItemStorageCategory } from "./storage-bar";
 import type {
   AiConfig,
   AiProvider,
+  AiRefineResult,
   ApfsSnapshot,
   AppLanguage,
   DiskHealth,
@@ -42,13 +47,15 @@ import type {
   ScanSummary,
   SnapshotDeleteResult,
   SnapshotListResult,
+  StorageCategoryKey,
   TrashResult,
   UpdateCheckResult,
   UpdateInstallEvent,
 } from "./types";
 
-type TabId = "resumo" | "itens" | "dev" | "ajustes";
-type RiskFilter = "todos" | RiskLevel;
+type TabId = "resumo" | "itens" | "ajustes";
+type RiskFilter = "todos" | RiskLevel | "orphan";
+type ItemSort = "largest" | "oldest" | "safest";
 
 type PendingConfirmAction =
   | {
@@ -67,7 +74,7 @@ type PendingConfirmAction =
     }
   | {
       kind: "dev";
-      originTab: "dev";
+      originTab: "ajustes";
       isPermanent: boolean;
       getLabel: () => string;
       getActionLabel: (inProgress: boolean) => string;
@@ -78,6 +85,7 @@ interface AppViewState {
   activeTab: TabId;
   appVersion: string;
   language: AppLanguage;
+  languageSeq: number;
   updateResult: UpdateCheckResult | null;
   checkingUpdate: boolean;
   installingUpdate: boolean;
@@ -99,19 +107,28 @@ interface AppViewState {
   expandedItemIds: Set<string>;
   scanning: boolean;
   scanProgressText: string;
+  scanGeneration: number;
+  aiRefiningCount: number;
   trashing: boolean;
   riskFilter: RiskFilter;
+  categoryFilter: StorageCategoryKey | null;
+  searchQuery: string;
+  sortBy: ItemSort;
   highlightedItemId: string | null;
   pendingConfirm: PendingConfirmAction | null;
   settingsError: string | null;
   detectingModels: boolean;
   savingSettings: boolean;
+  devSubViewOpen: boolean;
+  settingsAiAccordionOpen: boolean;
+  settingsIgnoredAccordionOpen: boolean;
 }
 
 const state: AppViewState = {
   activeTab: "resumo",
   appVersion: "0.3.0",
-  language: "pt-br",
+  language: "en",
+  languageSeq: 0,
   updateResult: null,
   checkingUpdate: false,
   installingUpdate: false,
@@ -133,18 +150,25 @@ const state: AppViewState = {
   expandedItemIds: new Set<string>(),
   scanning: false,
   scanProgressText: "",
+  scanGeneration: 0,
+  aiRefiningCount: 0,
   trashing: false,
   riskFilter: "todos",
+  categoryFilter: null,
+  searchQuery: "",
+  sortBy: "largest",
   highlightedItemId: null,
   pendingConfirm: null,
   settingsError: null,
   detectingModels: false,
   savingSettings: false,
+  devSubViewOpen: false,
+  settingsAiAccordionOpen: false,
+  settingsIgnoredAccordionOpen: false,
 };
 
 const panelResumo = mustEl<HTMLElement>("#panel-resumo");
 const panelItens = mustEl<HTMLElement>("#panel-itens");
-const panelDev = mustEl<HTMLElement>("#panel-dev");
 const panelAjustes = mustEl<HTMLElement>("#panel-ajustes");
 const brandIconSlot = mustEl<HTMLElement>("#brand-icon-slot");
 const versionTag = mustEl<HTMLElement>("#version-tag");
@@ -153,7 +177,6 @@ const rescanIconBtn = mustEl<HTMLButtonElement>("#rescan-icon-btn");
 const tabListEl = mustEl<HTMLElement>("#tab-list");
 const tabResumoBtn = mustEl<HTMLButtonElement>("#tab-resumo");
 const tabItensBtn = mustEl<HTMLButtonElement>("#tab-itens");
-const tabDevBtn = mustEl<HTMLButtonElement>("#tab-dev");
 const tabAjustesBtn = mustEl<HTMLButtonElement>("#tab-ajustes");
 const confirmBar = mustEl<HTMLElement>("#confirm-bar");
 const confirmPermanentBadge = mustEl<HTMLElement>("#confirm-permanent-badge");
@@ -161,22 +184,25 @@ const confirmMessage = mustEl<HTMLElement>("#confirm-message");
 const confirmCancelBtn = mustEl<HTMLButtonElement>("#confirm-cancel-btn");
 const confirmAcceptBtn = mustEl<HTMLButtonElement>("#confirm-accept-btn");
 const toastEl = mustEl<HTMLElement>("#toast");
-const tabButtons = [tabResumoBtn, tabItensBtn, tabDevBtn, tabAjustesBtn];
+const tabButtons = [tabResumoBtn, tabItensBtn, tabAjustesBtn];
+
+const devMountEl = el("div", "dev-subview-mount");
 
 const devPanel = createDevPanel({
-  container: panelDev,
+  container: devMountEl,
+  isVisible: () => state.activeTab === "ajustes" && state.devSubViewOpen,
   getLanguage: () => state.language,
   isGlobalBusy: () => state.scanning || state.trashing || state.deletingSnapshots,
   requestConfirm: (req: DevConfirmRequest) => {
     state.pendingConfirm = {
       kind: "dev",
-      originTab: "dev",
+      originTab: "ajustes",
       ...req,
     };
     updateConfirmBar();
   },
   clearConfirm: () => {
-    if (state.pendingConfirm?.originTab === "dev" && !isMutating()) {
+    if (state.pendingConfirm?.kind === "dev" && !isMutating()) {
       state.pendingConfirm = null;
       updateConfirmBar();
     }
@@ -199,6 +225,20 @@ const devPanel = createDevPanel({
     }
   },
 });
+
+interface ItemsViewShell {
+  controls: HTMLElement;
+  searchInput: HTMLInputElement;
+  searchClearBtn: HTMLButtonElement;
+  sortSelect: HTMLSelectElement;
+  pillsWrap: HTMLElement;
+  cleanSafeSlot: HTMLElement;
+  subbar: HTMLElement;
+  listHost: HTMLElement;
+}
+
+let itemsShell: ItemsViewShell | null = null;
+let shouldScrollHighlightedIntoView = false;
 
 function isMutating(): boolean {
   return state.trashing || state.deletingSnapshots || devPanel.isBusy();
@@ -262,9 +302,9 @@ function syncAtmosphere(): void {
 const tabScrollTop: Record<TabId, number> = {
   resumo: 0,
   itens: 0,
-  dev: 0,
   ajustes: 0,
 };
+let devSubViewScrollTop = 0;
 
 function getTabScrollContainer(tab: TabId): HTMLElement | null {
   if (tab === "resumo") {
@@ -273,27 +313,68 @@ function getTabScrollContainer(tab: TabId): HTMLElement | null {
   if (tab === "itens") {
     return panelItens.querySelector<HTMLElement>(".items-list");
   }
-  if (tab === "dev") {
-    return panelDev.querySelector<HTMLElement>(".dev-body");
+  if (state.devSubViewOpen) {
+    return devMountEl.querySelector<HTMLElement>(".dev-body");
   }
   return panelAjustes;
 }
 
 function saveTabScroll(tab: TabId): void {
   const scroller = getTabScrollContainer(tab);
-  if (scroller) {
+  if (!scroller) {
+    return;
+  }
+  if (tab === "ajustes" && state.devSubViewOpen) {
+    devSubViewScrollTop = scroller.scrollTop;
+  } else {
     tabScrollTop[tab] = scroller.scrollTop;
   }
 }
 
 function restoreTabScroll(tab: TabId): void {
   const scroller = getTabScrollContainer(tab);
-  if (scroller) {
+  if (!scroller) {
+    return;
+  }
+  if (tab === "ajustes" && state.devSubViewOpen) {
+    scroller.scrollTop = devSubViewScrollTop;
+  } else {
     scroller.scrollTop = tabScrollTop[tab];
   }
 }
 
+function openDevSubView(): void {
+  const enabled = state.settingsDraft?.devToolsEnabled ?? state.aiConfig?.devToolsEnabled ?? false;
+  if (!enabled) {
+    return;
+  }
+  saveTabScroll("ajustes");
+  state.devSubViewOpen = true;
+  if (state.activeTab !== "ajustes") {
+    setActiveTab("ajustes");
+    return;
+  }
+  renderAjustes(true);
+  devPanel.activate();
+  restoreTabScroll("ajustes");
+}
+
+function exitDevSubView(): void {
+  if (!state.devSubViewOpen || devPanel.isBusy() || isMutating()) {
+    return;
+  }
+  saveTabScroll("ajustes");
+  devPanel.deactivate();
+  state.devSubViewOpen = false;
+  renderAjustes();
+  restoreTabScroll("ajustes");
+}
+
 function setActiveTab(tab: TabId): void {
+  if (tab === "ajustes" && state.activeTab === "ajustes" && state.devSubViewOpen) {
+    exitDevSubView();
+    return;
+  }
   saveTabScroll(state.activeTab);
   state.activeTab = tab;
   for (const btn of tabButtons) {
@@ -303,20 +384,15 @@ function setActiveTab(tab: TabId): void {
   }
   panelResumo.hidden = tab !== "resumo";
   panelItens.hidden = tab !== "itens";
-  panelDev.hidden = tab !== "dev";
   panelAjustes.hidden = tab !== "ajustes";
   if (state.pendingConfirm && state.pendingConfirm.originTab !== tab && !isMutating()) {
     state.pendingConfirm = null;
   }
-  if (tab === "dev") {
-    syncAtmosphere();
-    updateChrome();
-    updateConfirmBar();
+  const activatingDev = tab === "ajustes" && state.devSubViewOpen;
+  renderActiveTab(activatingDev);
+  if (activatingDev) {
     devPanel.activate();
-    restoreTabScroll("dev");
-    return;
   }
-  renderActiveTab();
   restoreTabScroll(tab);
 }
 
@@ -366,24 +442,27 @@ function updateChrome(): void {
     updateHeaderBtn.title = copy.header.checkUpdateTitle;
   }
 
-  tabResumoBtn.replaceChildren(icon(HardDrive, 12), el("span", undefined, copy.tabs.resumo));
+  tabResumoBtn.replaceChildren(icon(HardDrive, 13), el("span", undefined, copy.tabs.resumo));
 
   const count = state.summary?.items.length ?? 0;
   const countLabel = count > 99 ? "99+" : formatInt(count, state.language);
   const countBadge = el("span", "tab-count", countLabel);
   countBadge.hidden = count === 0;
   tabItensBtn.replaceChildren(
-    icon(FolderSearch, 12),
+    icon(FolderSearch, 13),
     el("span", undefined, copy.tabs.itens),
     countBadge,
   );
 
-  tabDevBtn.replaceChildren(icon(Code2, 12), el("span", undefined, copy.tabs.dev));
-
   tabAjustesBtn.replaceChildren(
-    icon(SlidersHorizontal, 12),
+    icon(SlidersHorizontal, 13),
     el("span", undefined, copy.tabs.ajustes),
   );
+
+  const devBackBtn = document.getElementById("dev-back-btn") as HTMLButtonElement | null;
+  if (devBackBtn) {
+    devBackBtn.disabled = devPanel.isBusy() || isMutating();
+  }
 }
 
 function updateConfirmBar(): void {
@@ -435,7 +514,7 @@ function updateConfirmBar(): void {
   document.documentElement.style.setProperty("--toast-bottom", `${offset}px`);
 }
 
-function renderActiveTab(): void {
+function renderActiveTab(skipDevRender = false): void {
   syncAtmosphere();
   updateChrome();
   updateConfirmBar();
@@ -443,11 +522,21 @@ function renderActiveTab(): void {
     renderResumo();
   } else if (state.activeTab === "itens") {
     renderItens();
-  } else if (state.activeTab === "dev") {
-    devPanel.render();
   } else {
-    renderAjustes();
+    renderAjustes(skipDevRender);
   }
+}
+
+function createAiRefiningPill(): HTMLElement {
+  const copy = getCopy(state.language);
+  const pill = el("span", "ai-refining-pill");
+  pill.setAttribute("role", "status");
+  pill.setAttribute("aria-live", "polite");
+  pill.append(
+    el("span", "ai-refining-dot"),
+    document.createTextNode(copy.summary.aiRefining(state.aiRefiningCount)),
+  );
+  return pill;
 }
 
 function renderResumo(): void {
@@ -584,8 +673,31 @@ function renderResumo(): void {
     actionRow.append(cleanSafeBtn);
   }
 
-  scanSection.append(scanHead, figures, scanDesc, actionRow);
-  panelResumo.append(diskSection, scanSection, buildSnapshotsSection());
+  scanSection.append(scanHead, figures, scanDesc);
+  if (state.aiRefiningCount > 0 && !state.scanning) {
+    scanSection.append(createAiRefiningPill());
+  }
+  scanSection.append(actionRow);
+
+  panelResumo.append(diskSection, scanSection);
+
+  if (state.summary && state.summary.items.length > 0) {
+    const breakdownCard = createStorageBreakdownCard({
+      summary: state.summary,
+      language: state.language,
+      onSelectCategory: (category) => {
+        state.riskFilter = "todos";
+        state.categoryFilter = category;
+        state.searchQuery = "";
+        setActiveTab("itens");
+      },
+    });
+    if (breakdownCard) {
+      panelResumo.append(breakdownCard);
+    }
+  }
+
+  panelResumo.append(buildSnapshotsSection());
 
   if (state.summary && state.summary.items.length > 0) {
     const villainsSection = el("section", "aqua-panel");
@@ -595,6 +707,8 @@ function renderResumo(): void {
     seeAllBtn.type = "button";
     seeAllBtn.addEventListener("click", () => {
       state.riskFilter = "todos";
+      state.categoryFilter = null;
+      state.searchQuery = "";
       setActiveTab("itens");
     });
     villainsHead.append(seeAllBtn);
@@ -614,10 +728,13 @@ function renderResumo(): void {
       );
       row.addEventListener("click", () => {
         state.highlightedItemId = item.id;
+        shouldScrollHighlightedIntoView = true;
         if (item.subitems.length > 0) {
           state.expandedItemIds.add(item.id);
         }
         state.riskFilter = "todos";
+        state.categoryFilter = null;
+        state.searchQuery = "";
         setActiveTab("itens");
       });
       list.append(row);
@@ -759,74 +876,271 @@ function buildSnapshotsSection(): HTMLElement {
   return section;
 }
 
-function renderItens(): void {
-  const prevScroll = panelItens.querySelector(".items-list")?.scrollTop ?? 0;
-  const copy = getCopy(state.language);
-  panelItens.replaceChildren();
-
-  if (!state.summary) {
-    const empty = el("div", "empty-state");
-    empty.append(
-      icon(FolderSearch, 24),
-      el("h2", "section-heading", copy.items.emptyTitle),
-      el("p", "muted", copy.items.emptyDesc),
-    );
-    const btn = el("button", "btn btn-primary");
-    btn.type = "button";
-    btn.disabled = isScanningAny() || isMutating();
-    btn.append(
-      icon(ScanSearch, 14),
-      document.createTextNode(state.scanning ? copy.summary.scanning : copy.summary.scanDisk),
-    );
-    btn.addEventListener("click", () => {
-      void runScan();
-    });
-    empty.append(btn);
-    panelItens.append(empty);
-    return;
+function ensureItemsShell(): ItemsViewShell {
+  if (itemsShell) {
+    return itemsShell;
   }
 
+  const controls = el("div", "items-controls");
+
+  const searchRow = el("div", "items-search-row");
+  const searchWrap = el("div", "search-input-wrap");
+  const searchIconWrap = el("span", "search-input-icon");
+  searchIconWrap.append(icon(Search, 12));
+
+  const searchInput = el("input", "search-input");
+  searchInput.id = "items-search-input";
+  searchInput.type = "search";
+  searchInput.autocomplete = "off";
+  searchInput.spellcheck = false;
+
+  const searchClearBtn = el("button", "search-clear-btn");
+  searchClearBtn.type = "button";
+  searchClearBtn.hidden = true;
+  searchClearBtn.append(icon(X, 11));
+
+  searchInput.addEventListener("input", () => {
+    state.searchQuery = searchInput.value;
+    searchClearBtn.hidden = state.searchQuery.length === 0;
+    renderItensList();
+  });
+
+  searchClearBtn.addEventListener("click", () => {
+    state.searchQuery = "";
+    searchInput.value = "";
+    searchClearBtn.hidden = true;
+    renderItensList();
+    searchInput.focus();
+  });
+
+  searchWrap.append(searchIconWrap, searchInput, searchClearBtn);
+
+  const sortSelect = el("select", "select select-sort");
+  sortSelect.id = "items-sort-select";
+  sortSelect.addEventListener("change", () => {
+    state.sortBy = sortSelect.value as ItemSort;
+    renderItensList();
+  });
+
+  searchRow.append(searchWrap, sortSelect);
+
   const toolbar = el("div", "items-toolbar");
-  const pills = el("div", "filter-pills");
-  const filters: Array<{ id: RiskFilter; label: string }> = [
+  const pillsWrap = el("div", "filter-pills");
+  const cleanSafeSlot = el("div", "dev-inline-actions");
+  toolbar.append(pillsWrap, cleanSafeSlot);
+
+  const subbar = el("div", "items-subbar");
+  subbar.hidden = true;
+
+  controls.append(searchRow, toolbar, subbar);
+
+  const listHost = el("div", "items-list-host");
+
+  itemsShell = {
+    controls,
+    searchInput,
+    searchClearBtn,
+    sortSelect,
+    pillsWrap,
+    cleanSafeSlot,
+    subbar,
+    listHost,
+  };
+  return itemsShell;
+}
+
+function syncItemsControls(): void {
+  if (!state.summary) {
+    return;
+  }
+  const shell = ensureItemsShell();
+  const copy = getCopy(state.language);
+
+  shell.searchInput.placeholder = copy.items.searchPlaceholder;
+  shell.searchInput.setAttribute("aria-label", copy.items.searchAria);
+  if (shell.searchInput.value !== state.searchQuery) {
+    shell.searchInput.value = state.searchQuery;
+  }
+  shell.searchClearBtn.hidden = state.searchQuery.length === 0;
+  shell.searchClearBtn.setAttribute("aria-label", copy.items.clearSearchAria);
+  shell.searchClearBtn.title = copy.items.clearSearchAria;
+
+  shell.sortSelect.setAttribute("aria-label", copy.items.sortAria);
+  const sortOptions: Array<{ value: ItemSort; label: string }> = [
+    { value: "largest", label: copy.items.sortLargest },
+    { value: "oldest", label: copy.items.sortOldest },
+    { value: "safest", label: copy.items.sortSafest },
+  ];
+  if (shell.sortSelect.options.length !== sortOptions.length) {
+    shell.sortSelect.replaceChildren();
+    for (const opt of sortOptions) {
+      const optEl = el("option", undefined, opt.label);
+      optEl.value = opt.value;
+      shell.sortSelect.append(optEl);
+    }
+  } else {
+    sortOptions.forEach((opt, idx) => {
+      const optEl = shell.sortSelect.options[idx];
+      optEl.value = opt.value;
+      optEl.textContent = opt.label;
+    });
+  }
+  shell.sortSelect.value = state.sortBy;
+
+  const hasOrphans = state.summary.items.some((item) => item.isOrphanApp);
+  if (state.riskFilter === "orphan" && !hasOrphans) {
+    state.riskFilter = "todos";
+  }
+
+  const filters: Array<{ id: RiskFilter; label: string; extraClass?: string }> = [
     { id: "todos", label: copy.items.filterAll },
     { id: "baixo", label: copy.risk.baixo },
     { id: "medio", label: copy.risk.medio },
     { id: "alto", label: copy.risk.alto },
   ];
+  if (hasOrphans) {
+    filters.push({ id: "orphan", label: copy.items.filterOrphan, extraClass: "is-orphan" });
+  }
 
+  shell.pillsWrap.replaceChildren();
   for (const filter of filters) {
-    const pill = el("button", "filter-pill", filter.label);
+    const pill = el("button", `filter-pill${filter.extraClass ? ` ${filter.extraClass}` : ""}`, filter.label);
     const active = state.riskFilter === filter.id;
     pill.type = "button";
     pill.classList.toggle("is-active", active);
     pill.setAttribute("aria-pressed", active ? "true" : "false");
     pill.addEventListener("click", () => {
       state.riskFilter = filter.id;
-      renderItens();
+      syncItemsControls();
+      renderItensList();
     });
-    pills.append(pill);
+    shell.pillsWrap.append(pill);
   }
 
-  toolbar.append(pills);
+  shell.subbar.replaceChildren();
+  if (state.categoryFilter !== null) {
+    const cat = state.categoryFilter;
+    const chip = el("span", "category-filter-chip");
+    chip.append(
+      el("span", `storage-dot is-${cat}`),
+      el("span", undefined, copy.storage.categories[cat]),
+    );
+    const clearBtn = el("button", "category-filter-clear");
+    clearBtn.type = "button";
+    clearBtn.setAttribute("aria-label", copy.items.clearCategoryFilterAria);
+    clearBtn.title = copy.items.clearCategoryFilterAria;
+    clearBtn.append(icon(X, 11));
+    clearBtn.addEventListener("click", () => {
+      state.categoryFilter = null;
+      syncItemsControls();
+      renderItensList();
+    });
+    chip.append(clearBtn);
+    shell.subbar.append(chip);
+  }
+  if (state.aiRefiningCount > 0 && !state.scanning) {
+    shell.subbar.append(createAiRefiningPill());
+  }
+  shell.subbar.hidden = shell.subbar.childElementCount === 0;
+}
 
-  const safeTargets = collectSafeTargets();
+function riskSortOrder(risk: RiskLevel): number {
+  if (risk === "baixo") {
+    return 0;
+  }
+  if (risk === "medio") {
+    return 1;
+  }
+  return 2;
+}
+
+function getFilteredAndSortedItems(): ScanItem[] {
+  if (!state.summary) {
+    return [];
+  }
+  const query = state.searchQuery.trim().toLowerCase();
+
+  const filtered = state.summary.items.filter((item) => {
+    if (state.categoryFilter !== null && getItemStorageCategory(item) !== state.categoryFilter) {
+      return false;
+    }
+    if (state.riskFilter === "orphan") {
+      if (!item.isOrphanApp) {
+        return false;
+      }
+    } else if (state.riskFilter !== "todos" && item.risk !== state.riskFilter) {
+      return false;
+    }
+    if (query.length > 0) {
+      const matchesName = item.name.toLowerCase().includes(query);
+      const matchesPath = item.path.toLowerCase().includes(query);
+      const matchesReason = item.reason.toLowerCase().includes(query);
+      const matchesSub = item.subitems.some((sub) => sub.name.toLowerCase().includes(query));
+      if (!matchesName && !matchesPath && !matchesReason && !matchesSub) {
+        return false;
+      }
+    }
+    return true;
+  });
+
+  filtered.sort((a, b) => {
+    if (state.sortBy === "oldest") {
+      return b.daysSinceModified - a.daysSinceModified || b.sizeBytes - a.sizeBytes;
+    }
+    if (state.sortBy === "safest") {
+      return (
+        riskSortOrder(a.risk) - riskSortOrder(b.risk) ||
+        b.cleanableBytes - a.cleanableBytes ||
+        b.sizeBytes - a.sizeBytes
+      );
+    }
+    return b.sizeBytes - a.sizeBytes || a.name.localeCompare(b.name);
+  });
+
+  return filtered;
+}
+
+function hasActiveItemsFilter(): boolean {
+  return (
+    state.riskFilter !== "todos" ||
+    state.categoryFilter !== null ||
+    state.searchQuery.trim().length > 0
+  );
+}
+
+function updateItemsCleanSafeButton(visibleItems: ScanItem[]): void {
+  if (!itemsShell || !state.summary) {
+    return;
+  }
+  const copy = getCopy(state.language);
+  itemsShell.cleanSafeSlot.replaceChildren();
+  const scopedItems = hasActiveItemsFilter() ? visibleItems : state.summary.items;
+  const safeTargets = collectSafeTargets(scopedItems);
   if (safeTargets.paths.length > 0) {
     const cleanAllBtn = el("button", "btn btn-secondary btn-xs");
     cleanAllBtn.type = "button";
     cleanAllBtn.disabled = isScanningAny() || isMutating();
     cleanAllBtn.append(icon(Trash2, 11), document.createTextNode(copy.items.cleanSafe));
     cleanAllBtn.addEventListener("click", () => {
-      requestCleanSafeTargets();
+      const currentScope = hasActiveItemsFilter()
+        ? getFilteredAndSortedItems()
+        : state.summary?.items;
+      requestCleanSafeTargets(currentScope);
     });
-    toolbar.append(cleanAllBtn);
+    itemsShell.cleanSafeSlot.append(cleanAllBtn);
   }
+}
 
-  panelItens.append(toolbar);
+function renderItensList(): void {
+  if (!state.summary || !itemsShell) {
+    return;
+  }
+  const copy = getCopy(state.language);
+  const prevScroll = itemsShell.listHost.querySelector<HTMLElement>(".items-list")?.scrollTop ?? 0;
+  itemsShell.listHost.replaceChildren();
 
-  const visibleItems = state.summary.items.filter(
-    (item) => state.riskFilter === "todos" || item.risk === state.riskFilter,
-  );
+  const visibleItems = getFilteredAndSortedItems();
+  updateItemsCleanSafeButton(visibleItems);
 
   if (visibleItems.length === 0) {
     const empty = el("div", "empty-state");
@@ -834,27 +1148,45 @@ function renderItens(): void {
       el("h2", "section-heading", copy.items.filterEmptyTitle),
       el("p", "muted", copy.items.filterEmptyDesc),
     );
-    panelItens.append(empty);
+    if (hasActiveItemsFilter()) {
+      const resetBtn = el("button", "btn btn-secondary btn-xs", copy.items.resetFilters);
+      resetBtn.type = "button";
+      resetBtn.addEventListener("click", () => {
+        state.riskFilter = "todos";
+        state.categoryFilter = null;
+        state.searchQuery = "";
+        syncItemsControls();
+        renderItensList();
+      });
+      empty.append(resetBtn);
+    }
+    itemsShell.listHost.append(empty);
     return;
   }
 
   const maxItemBytes = Math.max(1, ...visibleItems.map((item) => item.sizeBytes));
   const list = el("div", "items-list");
+  let highlightedEl: HTMLElement | null = null;
+
   for (const item of visibleItems) {
     const row = el("article", "item-row");
     if (state.highlightedItemId === item.id) {
       row.classList.add("is-highlighted");
+      highlightedEl = row;
     }
 
     const top = el("div", "item-top");
     const titleGroup = el("div", "item-title-group");
-    titleGroup.append(
-      el("span", `risk-badge risk-${item.risk}`, copy.risk[item.risk]),
-      el("span", "item-name", item.name),
-    );
+    titleGroup.append(el("span", `risk-badge risk-${item.risk}`, copy.risk[item.risk]));
+    if (item.isOrphanApp) {
+      titleGroup.append(el("span", "orphan-badge", copy.items.orphanBadge));
+    }
+    const nameSpan = el("span", "item-name", item.name);
+    nameSpan.title = item.path;
+    titleGroup.append(nameSpan);
     if (item.aiClassified) {
       const chip = el("span", "ai-chip");
-      chip.append(icon(Sparkles, 10), document.createTextNode(state.language === "en" ? "AI" : "IA"));
+      chip.append(icon(Sparkles, 10), document.createTextNode(copy.items.aiChip));
       titleGroup.append(chip);
     }
     top.append(
@@ -906,7 +1238,7 @@ function renderItens(): void {
         } else {
           state.expandedItemIds.add(item.id);
         }
-        renderItens();
+        renderItensList();
       });
       actions.append(expandBtn);
     }
@@ -932,6 +1264,7 @@ function renderItens(): void {
       void ignorePath(item.path, item.name);
     });
     actions.append(ignoreBtn);
+
     const trashBtn = el("button", "btn btn-ghost btn-xs");
     trashBtn.type = "button";
     trashBtn.disabled = isScanningAny() || isMutating();
@@ -1032,14 +1365,110 @@ function renderItens(): void {
     list.append(row);
   }
 
-  panelItens.append(list);
-  list.scrollTop = prevScroll;
+  itemsShell.listHost.append(list);
+  if (shouldScrollHighlightedIntoView && highlightedEl) {
+    shouldScrollHighlightedIntoView = false;
+    highlightedEl.scrollIntoView({ block: "nearest" });
+  } else {
+    list.scrollTop = prevScroll;
+  }
 }
 
-function renderAjustes(): void {
-  const prevScroll = panelAjustes.scrollTop;
+function renderItens(): void {
   const copy = getCopy(state.language);
+
+  if (!state.summary) {
+    panelItens.replaceChildren();
+    const empty = el("div", "empty-state");
+    empty.append(
+      icon(FolderSearch, 24),
+      el("h2", "section-heading", copy.items.emptyTitle),
+      el("p", "muted", copy.items.emptyDesc),
+    );
+    const btn = el("button", "btn btn-primary");
+    btn.type = "button";
+    btn.disabled = isScanningAny() || isMutating();
+    btn.append(
+      icon(ScanSearch, 14),
+      document.createTextNode(state.scanning ? copy.summary.scanning : copy.summary.scanDisk),
+    );
+    btn.addEventListener("click", () => {
+      void runScan();
+    });
+    empty.append(btn);
+    panelItens.append(empty);
+    return;
+  }
+
+  const shell = ensureItemsShell();
+  if (shell.controls.parentElement !== panelItens) {
+    panelItens.replaceChildren(shell.controls, shell.listHost);
+  }
+  syncItemsControls();
+  renderItensList();
+}
+
+function focusItemsSearch(): void {
+  if (!state.summary) {
+    return;
+  }
+  const input = document.getElementById("items-search-input") as HTMLInputElement | null;
+  if (input) {
+    input.focus();
+    input.select();
+  }
+}
+
+function getAiStatusBadge(draft: AiConfig): { text: string; active: boolean } {
+  const copy = getCopy(state.language);
+  if (draft.provider === "disabled") {
+    return { text: copy.settings.aiStatusOff, active: false };
+  }
+  if (draft.provider === "externalApi") {
+    return { text: copy.settings.aiStatusExternal, active: true };
+  }
+  const rawModel = draft.ollamaModel?.trim();
+  const model = !rawModel || rawModel.toLowerCase() === "auto" ? "Auto" : rawModel;
+  return { text: copy.settings.aiStatusOllama(model), active: true };
+}
+
+function renderAjustes(skipDevRender = false): void {
+  const copy = getCopy(state.language);
+
+  if (state.devSubViewOpen) {
+    panelAjustes.classList.add("is-dev-subview");
+    panelAjustes.replaceChildren();
+
+    const header = el("div", "dev-subview-header");
+    const backBtn = el("button", "btn btn-ghost btn-xs dev-back-btn");
+    backBtn.id = "dev-back-btn";
+    backBtn.type = "button";
+    backBtn.disabled = devPanel.isBusy() || isMutating();
+    backBtn.append(icon(ChevronLeft, 13), document.createTextNode(copy.settings.backToSettings));
+    backBtn.addEventListener("click", () => {
+      exitDevSubView();
+    });
+
+    const titleWrap = el("div", "heading-with-icon");
+    titleWrap.append(icon(Code2, 13), el("h2", "section-heading", copy.settings.devToolsSection));
+    header.append(backBtn, titleWrap);
+
+    panelAjustes.append(header, devMountEl);
+    if (!skipDevRender) {
+      devPanel.render();
+    }
+    return;
+  }
+
+  const activeEl = document.activeElement;
+  const focusedId =
+    activeEl instanceof HTMLElement && panelAjustes.contains(activeEl) && activeEl.id
+      ? activeEl.id
+      : null;
+  const prevScroll = panelAjustes.scrollTop;
+  panelAjustes.classList.remove("is-dev-subview");
   panelAjustes.replaceChildren();
+
   const cfg = state.aiConfig;
   if (!cfg) {
     const loading = el("div", "empty-state");
@@ -1053,26 +1482,24 @@ function renderAjustes(): void {
   }
   const draft: AiConfig = state.settingsDraft;
 
-  const form = el("form", "settings-form");
-  form.addEventListener("submit", (event) => {
-    event.preventDefault();
-    void saveSettings(draft);
-  });
+  const root = el("div", "settings-form");
 
-  const langSection = el("section", "aqua-panel");
-  const langField = el("div", "field");
-  const langLabel = el("label", "field-label");
+  // 1. General (compact macOS inset panel)
+  const generalPanel = el("section", "aqua-panel settings-compact-panel");
+
+  // 1a. Language inline row
+  const langRow = el("div", "setting-inline-row");
+  const langLabel = el("label", "setting-row-label");
   langLabel.htmlFor = "language-select";
-  const langTitle = el("span", "heading-with-icon");
-  langTitle.append(icon(Globe, 13), document.createTextNode(copy.settings.languageLabel));
-  langLabel.append(langTitle);
+  langLabel.title = copy.settings.languageHint;
+  langLabel.append(icon(Globe, 13), document.createTextNode(copy.settings.languageLabel));
 
-  const langSelect = el("select", "select");
+  const langSelect = el("select", "select select-compact");
   langSelect.id = "language-select";
   langSelect.name = "language";
   const languages: Array<{ value: AppLanguage; label: string }> = [
-    { value: "pt-br", label: "Português (Brasil)" },
     { value: "en", label: "English" },
+    { value: "pt-br", label: "Português (BR)" },
     { value: "es", label: "Español" },
   ];
   for (const langOpt of languages) {
@@ -1083,72 +1510,156 @@ function renderAjustes(): void {
   }
   langSelect.addEventListener("change", () => {
     const chosen = langSelect.value as AppLanguage;
-    draft.language = chosen;
-    state.language = chosen;
     void saveLanguagePreference(chosen);
   });
-  langField.append(langLabel, langSelect);
-  langSection.append(langField, el("p", "muted", copy.settings.languageHint));
+  langRow.append(langLabel, langSelect);
 
-  const minSection = el("section", "aqua-panel");
-  const minField = el("div", "field");
-  const minLabelRow = el("label", "field-label");
-  minLabelRow.htmlFor = "min-mb-number";
-  minLabelRow.append(el("span", undefined, copy.settings.minFolderSize), el("span", "muted", "MB"));
+  // 1b. Min size quick-chips inline row
+  const minRow = el("div", "setting-inline-row");
+  const minLabel = el("span", "setting-row-label", copy.settings.minFolderSizeShort);
+  minLabel.title = copy.settings.minFolderSize;
 
-  const rangeRow = el("div", "range-row");
-  const range = el("input", "range-input");
-  range.type = "range";
-  range.min = "1";
-  range.max = "500";
-  range.value = String(draft.minMb);
-  range.setAttribute("aria-label", copy.settings.minSizeAria);
+  const presets = [10, 25, 50, 100];
+  const sizeChoices = presets.includes(draft.minMb) ? presets : [...presets, draft.minMb].sort((a, b) => a - b);
+  const sizeChips = el("div", "size-chips");
+  sizeChips.setAttribute("role", "group");
+  sizeChips.setAttribute("aria-label", copy.settings.minSizeAria);
+  for (const mb of sizeChoices) {
+    const chip = el("button", "size-chip tabular", `${mb}M`);
+    const active = draft.minMb === mb;
+    chip.id = `min-mb-chip-${mb}`;
+    chip.type = "button";
+    chip.classList.toggle("is-active", active);
+    chip.setAttribute("aria-pressed", String(active));
+    chip.addEventListener("click", () => {
+      if (draft.minMb === mb) {
+        return;
+      }
+      draft.minMb = mb;
+      void saveMinMbPreference(mb);
+    });
+    sizeChips.append(chip);
+  }
+  minRow.append(minLabel, sizeChips);
 
-  const numberInput = el("input", "input number-input");
-  numberInput.id = "min-mb-number";
-  numberInput.name = "minMb";
-  numberInput.type = "number";
-  numberInput.min = "1";
-  numberInput.max = "10240";
-  numberInput.value = String(draft.minMb);
-
-  range.addEventListener("input", () => {
-    draft.minMb = Math.max(1, Number(range.value) || 1);
-    numberInput.value = String(draft.minMb);
+  // 1c. Launch at login compact toggle
+  const autostartRow = el("label", "toggle-row is-compact");
+  autostartRow.htmlFor = "autostart-toggle";
+  autostartRow.title = copy.settings.autostartHint;
+  autostartRow.append(el("span", "setting-row-label", copy.settings.autostartLabel));
+  const autostartSwitch = el("input", "toggle-switch");
+  autostartSwitch.id = "autostart-toggle";
+  autostartSwitch.type = "checkbox";
+  autostartSwitch.checked = state.autostartEnabled;
+  autostartSwitch.disabled = state.updatingAutostart;
+  autostartSwitch.addEventListener("change", () => {
+    void toggleAutostart(autostartSwitch.checked);
   });
-  numberInput.addEventListener("input", () => {
-    draft.minMb = Math.max(1, Number(numberInput.value) || 1);
-    range.value = String(Math.min(500, draft.minMb));
+  autostartRow.append(autostartSwitch);
+
+  // 1d. Low-disk alert (<15%) compact toggle
+  const alertRow = el("label", "toggle-row is-compact");
+  alertRow.htmlFor = "low-disk-alert-toggle";
+  alertRow.title = copy.settings.lowDiskAlertHint;
+  alertRow.append(el("span", "setting-row-label", copy.settings.lowDiskAlertShort));
+  const alertSwitch = el("input", "toggle-switch");
+  alertSwitch.id = "low-disk-alert-toggle";
+  alertSwitch.type = "checkbox";
+  alertSwitch.checked = draft.lowDiskAlertEnabled;
+  alertSwitch.addEventListener("change", () => {
+    draft.lowDiskAlertEnabled = alertSwitch.checked;
+    void saveLowDiskAlertPreference(alertSwitch.checked);
+  });
+  alertRow.append(alertSwitch);
+
+  generalPanel.append(langRow, minRow, autostartRow, alertRow);
+
+  // 2. Developer Tools (compact panel)
+  const devPanelCard = el("section", "aqua-panel settings-compact-panel");
+  const devModeRow = el("label", "toggle-row is-compact");
+  devModeRow.htmlFor = "dev-mode-toggle";
+  devModeRow.title = copy.settings.devModeHint;
+  const devModeLabel = el("span", "setting-row-label");
+  devModeLabel.append(icon(Code2, 13), document.createTextNode(copy.settings.devModeLabel));
+  const devModeSwitch = el("input", "toggle-switch");
+  devModeSwitch.id = "dev-mode-toggle";
+  devModeSwitch.type = "checkbox";
+  devModeSwitch.checked = draft.devToolsEnabled;
+  devModeSwitch.addEventListener("change", () => {
+    draft.devToolsEnabled = devModeSwitch.checked;
+    void saveDevToolsEnabledPreference(devModeSwitch.checked);
+  });
+  devModeRow.append(devModeLabel, devModeSwitch);
+  devPanelCard.append(devModeRow);
+
+  if (draft.devToolsEnabled) {
+    const navBtn = el("button", "settings-nav-row");
+    navBtn.id = "open-dev-tools-btn";
+    navBtn.type = "button";
+    const navInfo = el("span", "settings-nav-info");
+    navInfo.append(
+      el("span", "settings-nav-title", copy.settings.openDevTools),
+      el("span", "settings-nav-sub", copy.settings.devToolsSubLabel),
+    );
+    const chevron = el("span", "settings-nav-chevron");
+    chevron.append(icon(ChevronRight, 14));
+    navBtn.append(navInfo, chevron);
+    navBtn.addEventListener("click", () => {
+      openDevSubView();
+    });
+    devPanelCard.append(navBtn);
+  }
+
+  // 3. Collapsible Accordion: AI Classification
+  const aiDetails = el("details", "aqua-accordion");
+  aiDetails.open = state.settingsAiAccordionOpen;
+  aiDetails.addEventListener("toggle", () => {
+    state.settingsAiAccordionOpen = aiDetails.open;
   });
 
-  rangeRow.append(range, numberInput);
-  minField.append(minLabelRow, rangeRow);
-  minSection.append(minField);
+  const aiSummary = el("summary", "aqua-accordion-summary");
+  const aiTitleWrap = el("span", "heading-with-icon");
+  aiTitleWrap.append(icon(Cpu, 13), el("span", "section-heading", copy.settings.aiAccordionTitle));
 
-  const aiSection = el("section", "aqua-panel");
+  const aiBadgeInfo = getAiStatusBadge(draft);
+  const aiRight = el("span", "accordion-right");
+  const aiBadge = el(
+    "span",
+    `accordion-badge${aiBadgeInfo.active ? " is-active" : ""}`,
+    aiBadgeInfo.text,
+  );
+  aiBadge.title = aiBadgeInfo.text;
+  const aiChev = el("span", "accordion-chevron");
+  aiChev.append(icon(ChevronRight, 13));
+  aiRight.append(aiBadge, aiChev);
+  aiSummary.append(aiTitleWrap, aiRight);
+
+  const aiBody = el("form", "aqua-accordion-body");
+  aiBody.addEventListener("submit", (event) => {
+    event.preventDefault();
+    void saveSettings(draft);
+  });
+
   const providerField = el("div", "field");
-  const providerLabel = el("label", "field-label");
+  const providerLabel = el("label", "field-label", copy.settings.aiEngineLabel);
   providerLabel.htmlFor = "ai-provider-select";
-  const providerTitle = el("span", "heading-with-icon");
-  providerTitle.append(icon(Cpu, 13), document.createTextNode(copy.settings.aiEngineLabel));
-  providerLabel.append(providerTitle);
 
   const providerSelect = el("select", "select");
   providerSelect.id = "ai-provider-select";
   providerSelect.name = "provider";
-  const options: Array<{ value: AiProvider; text: string }> = [
+  const providerOptions: Array<{ value: AiProvider; text: string }> = [
     { value: "ollama", text: copy.settings.providerOllama },
     { value: "externalApi", text: copy.settings.providerExternal },
     { value: "disabled", text: copy.settings.providerDisabled },
   ];
-  for (const opt of options) {
+  for (const opt of providerOptions) {
     const optionEl = el("option", undefined, opt.text);
     optionEl.value = opt.value;
     optionEl.selected = draft.provider === opt.value;
     providerSelect.append(optionEl);
   }
   providerField.append(providerLabel, providerSelect);
-  aiSection.append(providerField);
+  aiBody.append(providerField);
 
   const dynamicFields = el("div", "settings-form");
 
@@ -1160,7 +1671,7 @@ function renderAjustes(): void {
         label: copy.settings.ollamaEndpoint,
         type: "url",
         value: draft.ollamaEndpoint,
-        placeholder: "http://127.0.0.1:11434…",
+        placeholder: "http://127.0.0.1:11434",
         onInput: (val) => {
           draft.ollamaEndpoint = val;
         },
@@ -1194,6 +1705,9 @@ function renderAjustes(): void {
       }
       modelSelect.addEventListener("change", () => {
         draft.ollamaModel = modelSelect.value;
+        const badge = getAiStatusBadge(draft);
+        aiBadge.textContent = badge.text;
+        aiBadge.title = badge.text;
       });
       modelField.append(modelLabel, modelSelect);
 
@@ -1208,7 +1722,7 @@ function renderAjustes(): void {
         label: copy.settings.externalEndpoint,
         type: "url",
         value: draft.externalEndpoint,
-        placeholder: "https://api.openai.com/v1/chat/completions…",
+        placeholder: "https://api.openai.com/v1/chat/completions",
         onInput: (val) => {
           draft.externalEndpoint = val;
         },
@@ -1218,7 +1732,7 @@ function renderAjustes(): void {
         label: copy.settings.model,
         type: "text",
         value: draft.externalModel,
-        placeholder: "gpt-4o-mini…",
+        placeholder: "gpt-4o-mini",
         onInput: (val) => {
           draft.externalModel = val;
         },
@@ -1239,10 +1753,10 @@ function renderAjustes(): void {
     }
   }
 
-  const actions = el("div", "action-row");
+  const aiActions = el("div", "action-row");
   const detectBtn = el(
     "button",
-    "btn btn-secondary",
+    "btn btn-secondary btn-xs",
     state.detectingModels ? copy.settings.detecting : copy.settings.detectModels,
   );
   detectBtn.type = "button";
@@ -1251,74 +1765,61 @@ function renderAjustes(): void {
     void detectOllamaModels(draft);
   });
 
+  const saveBtn = el(
+    "button",
+    "btn btn-primary btn-xs",
+    state.savingSettings ? copy.settings.saving : copy.settings.saveSettings,
+  );
+  saveBtn.type = "submit";
+  saveBtn.disabled = state.savingSettings;
+
   providerSelect.addEventListener("change", () => {
     draft.provider = providerSelect.value as AiProvider;
     state.settingsError = null;
     detectBtn.disabled = state.detectingModels || draft.provider !== "ollama";
+    const badge = getAiStatusBadge(draft);
+    aiBadge.textContent = badge.text;
+    aiBadge.title = badge.text;
+    aiBadge.classList.toggle("is-active", badge.active);
     renderProviderInputs();
   });
 
   renderProviderInputs();
-  aiSection.append(dynamicFields);
-
+  aiBody.append(dynamicFields);
   if (state.settingsError) {
-    aiSection.append(el("p", "inline-error", state.settingsError));
+    aiBody.append(el("p", "inline-error", state.settingsError));
   }
+  aiActions.append(detectBtn, saveBtn);
+  aiBody.append(aiActions);
+  aiDetails.append(aiSummary, aiBody);
 
-  const systemSection = el("section", "aqua-panel");
-  const systemTitle = el("span", "heading-with-icon");
-  systemTitle.append(icon(SlidersHorizontal, 13), el("h2", "section-heading", copy.settings.systemSectionLabel));
-  systemSection.append(systemTitle);
-
-  const autostartRow = el("label", "toggle-row");
-  autostartRow.htmlFor = "autostart-toggle";
-  const autostartInfo = el("span", "toggle-info");
-  autostartInfo.append(
-    el("span", "toggle-title", copy.settings.autostartLabel),
-    el("span", "toggle-hint", copy.settings.autostartHint),
-  );
-  const autostartSwitch = el("input", "toggle-switch");
-  autostartSwitch.id = "autostart-toggle";
-  autostartSwitch.type = "checkbox";
-  autostartSwitch.checked = state.autostartEnabled;
-  autostartSwitch.disabled = state.updatingAutostart;
-  autostartSwitch.addEventListener("change", () => {
-    void toggleAutostart(autostartSwitch.checked);
+  // 4. Collapsible Accordion: Ignored Folders
+  const ignoredDetails = el("details", "aqua-accordion");
+  ignoredDetails.open = state.settingsIgnoredAccordionOpen;
+  ignoredDetails.addEventListener("toggle", () => {
+    state.settingsIgnoredAccordionOpen = ignoredDetails.open;
   });
-  autostartRow.append(autostartInfo, autostartSwitch);
 
-  const alertRow = el("label", "toggle-row");
-  alertRow.htmlFor = "low-disk-alert-toggle";
-  const alertInfo = el("span", "toggle-info");
-  alertInfo.append(
-    el("span", "toggle-title", copy.settings.lowDiskAlertLabel),
-    el("span", "toggle-hint", copy.settings.lowDiskAlertHint),
+  const ignoredSummary = el("summary", "aqua-accordion-summary");
+  const ignoredTitleWrap = el("span", "heading-with-icon");
+  ignoredTitleWrap.append(
+    icon(EyeOff, 13),
+    el("span", "section-heading", copy.settings.ignoredAccordionTitle),
   );
-  const alertSwitch = el("input", "toggle-switch");
-  alertSwitch.id = "low-disk-alert-toggle";
-  alertSwitch.type = "checkbox";
-  alertSwitch.checked = draft.lowDiskAlertEnabled;
-  alertSwitch.addEventListener("change", () => {
-    draft.lowDiskAlertEnabled = alertSwitch.checked;
-    void saveLowDiskAlertPreference(alertSwitch.checked);
-  });
-  alertRow.append(alertInfo, alertSwitch);
-  systemSection.append(autostartRow, alertRow);
-
-  const allowlistSection = el("section", "aqua-panel");
-  const allowlistHead = el("div", "surface-row");
-  const allowlistTitle = el("span", "heading-with-icon");
-  allowlistTitle.append(icon(EyeOff, 13), el("h2", "section-heading", copy.settings.allowlistLabel));
-  allowlistHead.append(
-    allowlistTitle,
+  const ignoredRight = el("span", "accordion-right");
+  ignoredRight.append(
     el("span", "snapshot-count-pill tabular", formatInt(cfg.ignoredPaths.length, state.language)),
   );
-  allowlistSection.append(allowlistHead);
+  const ignoredChev = el("span", "accordion-chevron");
+  ignoredChev.append(icon(ChevronRight, 13));
+  ignoredRight.append(ignoredChev);
+  ignoredSummary.append(ignoredTitleWrap, ignoredRight);
 
+  const ignoredBody = el("div", "aqua-accordion-body");
   if (cfg.ignoredPaths.length === 0) {
-    allowlistSection.append(el("p", "muted", copy.settings.allowlistEmpty));
+    ignoredBody.append(el("p", "muted", copy.settings.allowlistEmpty));
   } else {
-    allowlistSection.append(el("p", "muted", copy.settings.allowlistHint));
+    ignoredBody.append(el("p", "muted", copy.settings.allowlistHint));
     const ignoredList = el("div", "ignored-list");
     for (const ignoredPath of cfg.ignoredPaths) {
       const row = el("div", "ignored-row");
@@ -1339,21 +1840,17 @@ function renderAjustes(): void {
       row.append(info, removeBtn);
       ignoredList.append(row);
     }
-    allowlistSection.append(ignoredList);
+    ignoredBody.append(ignoredList);
   }
+  ignoredDetails.append(ignoredSummary, ignoredBody);
 
-  const saveBtn = el(
-    "button",
-    "btn btn-primary",
-    state.savingSettings ? copy.settings.saving : copy.settings.saveSettings,
-  );
-  saveBtn.type = "submit";
-  saveBtn.disabled = state.savingSettings;
-
-  actions.append(detectBtn, saveBtn);
-  form.append(langSection, systemSection, minSection, allowlistSection, aiSection, actions);
-  panelAjustes.append(form);
+  root.append(generalPanel, devPanelCard, aiDetails, ignoredDetails);
+  panelAjustes.append(root);
   panelAjustes.scrollTop = prevScroll;
+  if (focusedId) {
+    const restored = panelAjustes.querySelector<HTMLElement>(`#${CSS.escape(focusedId)}`);
+    restored?.focus({ preventScroll: true });
+  }
 }
 
 function createTextField(params: {
@@ -1384,14 +1881,15 @@ function createTextField(params: {
   return wrapper;
 }
 
-function collectSafeTargets(): { paths: string[]; totalBytes: number } {
-  if (!state.summary) {
+function collectSafeTargets(items?: ScanItem[]): { paths: string[]; totalBytes: number } {
+  const list = items ?? state.summary?.items ?? [];
+  if (list.length === 0) {
     return { paths: [], totalBytes: 0 };
   }
   const paths: string[] = [];
   let totalBytes = 0;
 
-  for (const item of state.summary.items) {
+  for (const item of list) {
     const hasHighSub = item.subitems.some((sub) => sub.risk === "alto");
     if (item.risk === "baixo" && !hasHighSub) {
       paths.push(item.path);
@@ -1410,8 +1908,8 @@ function collectSafeTargets(): { paths: string[]; totalBytes: number } {
   return { paths, totalBytes };
 }
 
-function requestCleanSafeTargets(): void {
-  const safeTargets = collectSafeTargets();
+function requestCleanSafeTargets(items?: ScanItem[]): void {
+  const safeTargets = collectSafeTargets(items);
   if (safeTargets.paths.length === 0) {
     return;
   }
@@ -1510,11 +2008,108 @@ async function refreshDiskHealth(): Promise<void> {
   }
 }
 
+const MAX_AI_BATCH_ITEMS = 8;
+
+async function runBackgroundAiRefinement(unknownItems: ScanItem[], generation: number): Promise<void> {
+  const targets = unknownItems.slice(0, MAX_AI_BATCH_ITEMS);
+  if (targets.length === 0) {
+    return;
+  }
+  const requestLang = state.language;
+  const requestProvider = state.aiConfig?.provider;
+  if (!requestProvider || requestProvider === "disabled") {
+    return;
+  }
+
+  state.aiRefiningCount = targets.length;
+  renderActiveTab();
+
+  try {
+    const result = await invoke<AiRefineResult>("refine_unknown_items_with_ai", {
+      items: targets,
+    });
+
+    if (
+      generation !== state.scanGeneration ||
+      !state.summary ||
+      state.language !== requestLang ||
+      state.aiConfig?.provider === "disabled" ||
+      state.aiConfig?.provider !== requestProvider
+    ) {
+      return;
+    }
+
+    if (result.updatedItems.length > 0) {
+      const updatedByPath = new Map<string, ScanItem>();
+      for (const updated of result.updatedItems) {
+        updatedByPath.set(normalizeMacPath(updated.path), updated);
+      }
+
+      const mergedItems: ScanItem[] = state.summary.items.map((existing) => {
+        const refined = updatedByPath.get(normalizeMacPath(existing.path));
+        if (!refined) {
+          return existing;
+        }
+        const refinedSubByPath = new Map(
+          refined.subitems.map((sub) => [normalizeMacPath(sub.path), sub]),
+        );
+        const mergedSubitems = existing.subitems.map((sub) => {
+          const refinedSub = refinedSubByPath.get(normalizeMacPath(sub.path));
+          if (!refinedSub) {
+            return sub;
+          }
+          return {
+            ...sub,
+            risk: refinedSub.risk,
+            reason: refinedSub.reason,
+            safeToClean: refinedSub.safeToClean,
+          };
+        });
+        const merged: ScanItem = {
+          ...existing,
+          risk: refined.risk,
+          reason: refined.reason,
+          aiClassified: refined.aiClassified,
+          selected: refined.selected,
+          subitems: mergedSubitems,
+          cleanableBytes: 0,
+        };
+        merged.cleanableBytes = recomputeItemCleanableBytes(merged);
+        return merged;
+      });
+
+      state.summary = {
+        ...state.summary,
+        items: mergedItems,
+        itemCount: mergedItems.length,
+        totalBytes: mergedItems.reduce((sum, item) => sum + item.sizeBytes, 0),
+        safeBytes: mergedItems.reduce((sum, item) => sum + item.cleanableBytes, 0),
+        aiAvailable: state.summary.aiAvailable || result.aiAvailable,
+      };
+    } else if (result.aiAvailable) {
+      state.summary = {
+        ...state.summary,
+        aiAvailable: true,
+      };
+    }
+  } catch {
+    // Background AI refinement is best-effort and non-blocking.
+  } finally {
+    if (generation === state.scanGeneration) {
+      state.aiRefiningCount = 0;
+      renderActiveTab();
+    }
+  }
+}
+
 async function runScan(): Promise<void> {
   if (isScanningAny() || isMutating()) {
     return;
   }
   const copy = getCopy(state.language);
+  state.scanGeneration += 1;
+  const generation = state.scanGeneration;
+  state.aiRefiningCount = 0;
   state.scanning = true;
   state.scanProgressText = copy.summary.startingScan;
   state.pendingConfirm = null;
@@ -1535,11 +2130,14 @@ async function runScan(): Promise<void> {
     }
   };
 
+  let completedSummary: ScanSummary | null = null;
+
   try {
     const summary = await invoke<ScanSummary>("scan_system", {
       minMb: state.aiConfig?.minMb ?? null,
       onEvent: channel,
     });
+    completedSummary = summary;
     state.summary = summary;
     const validIds = new Set(summary.items.map((item) => item.id));
     for (const id of state.expandedItemIds) {
@@ -1577,6 +2175,15 @@ async function runScan(): Promise<void> {
     state.scanning = false;
     state.scanProgressText = "";
     renderActiveTab();
+  }
+
+  if (completedSummary && state.aiConfig && state.aiConfig.provider !== "disabled") {
+    const unknownItems = completedSummary.items.filter(
+      (item) => item.ruleId === null && !item.aiClassified && !item.isOrphanApp,
+    );
+    if (unknownItems.length > 0) {
+      void runBackgroundAiRefinement(unknownItems, generation);
+    }
   }
 }
 
@@ -1844,23 +2451,155 @@ async function installUpdate(): Promise<void> {
   }
 }
 
+let configSaveQueue: Promise<void> = Promise.resolve();
+
+function enqueueConfigSave(patch: (base: AiConfig) => AiConfig): Promise<AiConfig> {
+  const task = configSaveQueue.then(async () => {
+    if (!state.aiConfig) {
+      throw new Error("Settings not loaded");
+    }
+    const next = sanitizeAiConfigForSave(patch(state.aiConfig));
+    const saved = await invoke<AiConfig>("set_ai_config", { config: next });
+    state.aiConfig = saved;
+    return saved;
+  });
+  configSaveQueue = task.then(
+    () => undefined,
+    () => undefined,
+  );
+  return task;
+}
+
 async function saveLanguagePreference(language: AppLanguage): Promise<void> {
+  state.languageSeq += 1;
+  const seq = state.languageSeq;
+  state.language = language;
+  if (state.settingsDraft) {
+    state.settingsDraft.language = language;
+  }
+  updateChrome();
+  renderActiveTab();
+
   if (!state.aiConfig) {
-    renderActiveTab();
     return;
   }
+
   try {
-    const saved = await invoke<AiConfig>("set_ai_config", {
-      config: sanitizeAiConfigForSave({ ...state.aiConfig, language }),
-    });
-    state.aiConfig = saved;
+    const saved = await enqueueConfigSave((base) => ({ ...base, language }));
+    if (seq !== state.languageSeq) {
+      return;
+    }
     state.language = saved.language;
     if (state.settingsDraft) {
       state.settingsDraft.language = saved.language;
     }
-    renderActiveTab();
-  } catch {
-    renderActiveTab();
+
+    if (state.summary && state.summary.items.length > 0) {
+      const scanGen = state.scanGeneration;
+      try {
+        const localized = await invoke<ScanItem[]>("localize_scan_items", {
+          items: state.summary.items,
+          language: saved.language,
+        });
+        if (
+          seq !== state.languageSeq ||
+          scanGen !== state.scanGeneration ||
+          !state.summary ||
+          localized.length === 0
+        ) {
+          return;
+        }
+        const localizedByPath = new Map(
+          localized.map((item) => [normalizeMacPath(item.path), item]),
+        );
+        const patchedItems = state.summary.items.map((existing) => {
+          const loc = localizedByPath.get(normalizeMacPath(existing.path));
+          if (!loc) {
+            return existing;
+          }
+          const locSubByPath = new Map(
+            loc.subitems.map((sub) => [normalizeMacPath(sub.path), sub]),
+          );
+          return {
+            ...existing,
+            reason: loc.reason,
+            subitems: existing.subitems.map((sub) => {
+              const locSub = locSubByPath.get(normalizeMacPath(sub.path));
+              return locSub ? { ...sub, reason: locSub.reason } : sub;
+            }),
+          };
+        });
+        state.summary = {
+          ...state.summary,
+          items: patchedItems,
+        };
+      } catch {
+        // Keep existing item reasons if localization command fails.
+      }
+    }
+
+    if (seq === state.languageSeq) {
+      renderActiveTab();
+    }
+  } catch (err) {
+    if (seq === state.languageSeq) {
+      if (state.aiConfig) {
+        state.language = state.aiConfig.language;
+        if (state.settingsDraft) {
+          state.settingsDraft.language = state.aiConfig.language;
+        }
+      }
+      showToast(getCopy(state.language).toasts.settingsSaveError(String(err)));
+      renderActiveTab();
+    }
+  }
+}
+
+async function saveMinMbPreference(minMb: number): Promise<void> {
+  if (!state.aiConfig) {
+    return;
+  }
+  renderAjustes();
+  try {
+    const saved = await enqueueConfigSave((base) => ({ ...base, minMb }));
+    if (state.settingsDraft && state.settingsDraft.minMb === minMb) {
+      state.settingsDraft.minMb = saved.minMb;
+    }
+  } catch (err) {
+    if (state.settingsDraft && state.aiConfig) {
+      state.settingsDraft.minMb = state.aiConfig.minMb;
+    }
+    showToast(getCopy(state.language).toasts.settingsSaveError(String(err)));
+  } finally {
+    renderAjustes();
+  }
+}
+
+async function saveDevToolsEnabledPreference(enabled: boolean): Promise<void> {
+  if (!state.aiConfig) {
+    return;
+  }
+  if (!enabled && state.devSubViewOpen) {
+    devPanel.deactivate();
+    state.devSubViewOpen = false;
+  }
+  renderAjustes();
+  try {
+    const saved = await enqueueConfigSave((base) => ({ ...base, devToolsEnabled: enabled }));
+    if (state.settingsDraft && state.settingsDraft.devToolsEnabled === enabled) {
+      state.settingsDraft.devToolsEnabled = saved.devToolsEnabled;
+    }
+    if (!saved.devToolsEnabled && state.devSubViewOpen) {
+      devPanel.deactivate();
+      state.devSubViewOpen = false;
+    }
+  } catch (err) {
+    if (state.settingsDraft && state.aiConfig) {
+      state.settingsDraft.devToolsEnabled = state.aiConfig.devToolsEnabled;
+    }
+    showToast(getCopy(state.language).toasts.settingsSaveError(String(err)));
+  } finally {
+    renderAjustes();
   }
 }
 
@@ -1868,19 +2607,17 @@ async function saveLowDiskAlertPreference(enabled: boolean): Promise<void> {
   if (!state.aiConfig) {
     return;
   }
+  renderAjustes();
   try {
-    const saved = await invoke<AiConfig>("set_ai_config", {
-      config: sanitizeAiConfigForSave({ ...state.aiConfig, lowDiskAlertEnabled: enabled }),
-    });
-    state.aiConfig = saved;
-    if (state.settingsDraft) {
+    const saved = await enqueueConfigSave((base) => ({ ...base, lowDiskAlertEnabled: enabled }));
+    if (state.settingsDraft && state.settingsDraft.lowDiskAlertEnabled === enabled) {
       state.settingsDraft.lowDiskAlertEnabled = saved.lowDiskAlertEnabled;
     }
   } catch (err) {
-    if (state.settingsDraft) {
+    if (state.settingsDraft && state.aiConfig) {
       state.settingsDraft.lowDiskAlertEnabled = state.aiConfig.lowDiskAlertEnabled;
     }
-    showToast(getCopy(state.language).toasts.updateError(String(err)));
+    showToast(getCopy(state.language).toasts.settingsSaveError(String(err)));
   } finally {
     renderAjustes();
   }
@@ -1973,8 +2710,15 @@ async function saveSettings(draft: AiConfig): Promise<void> {
   renderAjustes();
 
   try {
-    const saved = await invoke<AiConfig>("set_ai_config", { config: cleanDraft });
-    state.aiConfig = saved;
+    const saved = await enqueueConfigSave((base) => ({
+      ...base,
+      provider: cleanDraft.provider,
+      ollamaEndpoint: cleanDraft.ollamaEndpoint,
+      ollamaModel: cleanDraft.ollamaModel,
+      externalEndpoint: cleanDraft.externalEndpoint,
+      externalModel: cleanDraft.externalModel,
+      externalApiKey: cleanDraft.externalApiKey,
+    }));
     state.settingsDraft = sanitizeAiConfigForSave(saved);
     state.language = saved.language;
     showToast(getCopy(state.language).toasts.settingsSaved);
@@ -2016,6 +2760,18 @@ async function detectOllamaModels(draft: AiConfig): Promise<void> {
     state.detectingModels = false;
     renderActiveTab();
   }
+}
+
+function isTypingTarget(target: EventTarget | null): boolean {
+  if (!(target instanceof HTMLElement)) {
+    return false;
+  }
+  return (
+    target.tagName === "INPUT" ||
+    target.tagName === "TEXTAREA" ||
+    target.tagName === "SELECT" ||
+    target.isContentEditable
+  );
 }
 
 function wireEvents(): void {
@@ -2088,9 +2844,77 @@ function wireEvents(): void {
   });
 
   window.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && state.pendingConfirm && !isMutating()) {
-      state.pendingConfirm = null;
-      updateConfirmBar();
+    if (event.key === "Escape") {
+      if (state.pendingConfirm !== null) {
+        event.preventDefault();
+        if (!isMutating()) {
+          state.pendingConfirm = null;
+          updateConfirmBar();
+        }
+        return;
+      }
+      const activeEl = document.activeElement;
+      if (
+        state.activeTab === "itens" &&
+        activeEl instanceof HTMLInputElement &&
+        activeEl.id === "items-search-input"
+      ) {
+        event.preventDefault();
+        if (state.searchQuery.length > 0) {
+          state.searchQuery = "";
+          activeEl.value = "";
+          if (itemsShell) {
+            itemsShell.searchClearBtn.hidden = true;
+          }
+          renderItensList();
+        } else {
+          activeEl.blur();
+        }
+        return;
+      }
+      if (state.activeTab === "ajustes" && state.devSubViewOpen) {
+        event.preventDefault();
+        exitDevSubView();
+        return;
+      }
+      return;
+    }
+
+    const mod = event.metaKey || event.ctrlKey;
+    if (mod && !event.altKey && !event.shiftKey) {
+      const key = event.key.toLowerCase();
+      if (key === "r") {
+        event.preventDefault();
+        if (!isScanningAny() && !isMutating()) {
+          void runScan();
+        }
+        return;
+      }
+      if (key === "f") {
+        event.preventDefault();
+        setActiveTab("itens");
+        focusItemsSearch();
+        return;
+      }
+      if (key === "1") {
+        event.preventDefault();
+        setActiveTab("resumo");
+        return;
+      }
+      if (key === "2") {
+        event.preventDefault();
+        setActiveTab("itens");
+        return;
+      }
+      if (key === "3") {
+        event.preventDefault();
+        setActiveTab("ajustes");
+        return;
+      }
+    }
+
+    if (isTypingTarget(event.target)) {
+      return;
     }
   });
 }

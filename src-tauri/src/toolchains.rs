@@ -86,12 +86,12 @@ pub struct BrewCleanResult {
 
 fn format_cli_error(err: &CliError) -> String {
     match err {
-        CliError::NotFound(bin) => format!("Ferramenta não encontrada: {bin}"),
+        CliError::NotFound(bin) => format!("Tool not found: {bin}"),
         CliError::TimedOut { program, seconds } => {
-            format!("{program} excedeu o tempo limite de {seconds}s.")
+            format!("{program} timed out after {seconds}s.")
         }
         CliError::SpawnFailed { program, source } => {
-            format!("Falha ao executar {program}: {source}")
+            format!("Failed to run {program}: {source}")
         }
     }
 }
@@ -358,31 +358,31 @@ pub fn validate_toolchain_cache_target(
     engine: &RuleEngine,
 ) -> Result<PathBuf, String> {
     if !candidate.is_absolute() || has_unsafe_raw_path_syntax(candidate) {
-        return Err("Caminho inválido: apenas caminhos absolutos são permitidos.".to_string());
+        return Err("Invalid path: only clean absolute paths are allowed.".to_string());
     }
 
     let normalized = normalize_path(candidate);
     if engine.is_protected_or_ancestor(&normalized) {
-        return Err("Caminho protegido pela política do sistema.".to_string());
+        return Err("Path is protected by system security policy.".to_string());
     }
 
     let meta = fs::symlink_metadata(&normalized)
-        .map_err(|_| "Cache não encontrado no disco.".to_string())?;
+        .map_err(|_| "Cache directory not found on disk.".to_string())?;
     if meta.file_type().is_symlink() {
-        return Err("Links simbólicos não são removidos por segurança.".to_string());
+        return Err("Symlinks cannot be removed for safety.".to_string());
     }
     if !meta.file_type().is_dir() {
-        return Err("O alvo do cache deve ser um diretório.".to_string());
+        return Err("Cache target must be a directory.".to_string());
     }
 
-    let canonical =
-        fs::canonicalize(&normalized).map_err(|_| "Cache não encontrado no disco.".to_string())?;
+    let canonical = fs::canonicalize(&normalized)
+        .map_err(|_| "Cache directory not found on disk.".to_string())?;
     if engine.is_protected_or_ancestor(&canonical) {
-        return Err("Caminho protegido pela política do sistema.".to_string());
+        return Err("Path is protected by system security policy.".to_string());
     }
 
     let canonical_home = fs::canonicalize(engine.home_dir())
-        .map_err(|_| "Cache não encontrado no disco.".to_string())?;
+        .map_err(|_| "Cache directory not found on disk.".to_string())?;
 
     for &(_, _, _, rel_path) in TOOLCHAIN_CACHES {
         let allowed = normalize_path(&canonical_home.join(rel_path));
@@ -391,7 +391,7 @@ pub fn validate_toolchain_cache_target(
         }
     }
 
-    Err("Caminho fora dos caches de toolchains permitidos.".to_string())
+    Err("Path is outside the allowed toolchain caches.".to_string())
 }
 
 /// Validates and moves a single allowlisted toolchain cache directory to the macOS Trash.
@@ -415,7 +415,7 @@ pub fn trash_toolchain_cache(
 /// Returns an error if `brew` is missing or the Homebrew command fails.
 pub fn run_brew_clean(action: BrewCleanAction) -> Result<BrewCleanResult, String> {
     let brew_bin =
-        resolve_binary("brew").ok_or_else(|| "Homebrew não encontrado no sistema.".to_string())?;
+        resolve_binary("brew").ok_or_else(|| "Homebrew not found on this system.".to_string())?;
 
     let before_bytes = match action {
         BrewCleanAction::Cleanup => run_command_with_env_and_timeout(
@@ -444,7 +444,7 @@ pub fn run_brew_clean(action: BrewCleanAction) -> Result<BrewCleanResult, String
     if !output.success {
         let msg = output.stderr.trim();
         return Err(if msg.is_empty() {
-            "Falha ao executar limpeza do Homebrew.".to_string()
+            "Failed to run Homebrew cleanup.".to_string()
         } else {
             msg.to_string()
         });
@@ -486,7 +486,7 @@ pub fn run_brew_clean(action: BrewCleanAction) -> Result<BrewCleanResult, String
                 .map(str::trim)
                 .find(|line| !line.is_empty())
         })
-        .unwrap_or("Limpeza do Homebrew concluída.")
+        .unwrap_or("Homebrew cleanup completed.")
         .to_string();
 
     Ok(BrewCleanResult {

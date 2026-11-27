@@ -1,24 +1,25 @@
 //! Parallel filesystem scanner using jwalk and rayon for macOS directories.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime};
 
-use jwalk::{WalkDir, WalkDirGeneric};
+use jwalk::{Parallelism, WalkDir, WalkDirGeneric};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sysinfo::Disks;
 
+use crate::ai::AppLanguage;
+use crate::orphans::InstalledAppsIndex;
 use crate::rules::{
-    classify_subpath, has_unsafe_raw_path_syntax, normalize_path, path_starts_with_platform,
-    paths_equal_platform, RiskLevel, RuleEngine,
+    classify_subpath_localized, has_unsafe_raw_path_syntax, normalize_path,
+    path_starts_with_platform, paths_equal_platform, RiskLevel, RuleEngine,
 };
-
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const SECONDS_PER_DAY: u64 = 86_400;
 const MAX_SUBITEMS: usize = 8;
@@ -93,6 +94,8 @@ pub struct ScanItem {
     pub subitems: Vec<ScanSubItem>,
     pub cleanable_bytes: u64,
     pub top_extensions: Vec<ExtensionStat>,
+    #[serde(default)]
+    pub is_orphan_app: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -105,6 +108,10 @@ pub struct ScanSummary {
     pub skipped_permission_count: u64,
     pub duration_ms: u64,
     pub ai_available: bool,
+    #[serde(default)]
+    pub deduplicated_hardlinks: u64,
+    #[serde(default)]
+    pub hardlink_saved_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -146,8 +153,51 @@ pub(crate) struct RawScanOutput {
     pub items: Vec<ScanItem>,
     pub skipped_permission_count: u64,
     pub started_at: Instant,
+    pub deduplicated_hardlinks: u64,
+    pub hardlink_saved_bytes: u64,
 }
 
+#[derive(Default)]
+struct HardlinkTracker {
+    #[cfg(unix)]
+    seen: Mutex<HashSet<(u64, u64)>>,
+    dedup_count: AtomicU64,
+    saved_bytes: AtomicU64,
+}
+
+impl HardlinkTracker {
+    #[cfg(unix)]
+    fn record_or_skip(&self, meta: &fs::Metadata, size: u64) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() <= 1 {
+            return true;
+        }
+        let key = (meta.dev(), meta.ino());
+        let inserted = self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(key);
+        if !inserted {
+            self.dedup_count.fetch_add(1, Ordering::Relaxed);
+            self.saved_bytes.fetch_add(size, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    #[cfg(not(unix))]
+    fn record_or_skip(&self, _meta: &fs::Metadata, _size: u64) -> bool {
+        true
+    }
+
+    fn stats(&self) -> (u64, u64) {
+        (
+            self.dedup_count.load(Ordering::Relaxed),
+            self.saved_bytes.load(Ordering::Relaxed),
+        )
+    }
+}
 #[derive(Default)]
 struct ChildStats {
     size_bytes: u64,
@@ -391,30 +441,72 @@ pub(crate) fn scan_with_engine(
     scan_with_engine_and_ignored(engine, &[], min_mb, on_event)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_with_engine_and_ignored(
     engine: &RuleEngine,
     ignored_paths: &[PathBuf],
     min_mb: u64,
     on_event: &(impl Fn(ScanEvent) + Sync),
 ) -> RawScanOutput {
+    scan_with_engine_localized(engine, ignored_paths, min_mb, AppLanguage::En, on_event)
+}
+
+pub(crate) fn scan_with_engine_localized(
+    engine: &RuleEngine,
+    ignored_paths: &[PathBuf],
+    min_mb: u64,
+    language: AppLanguage,
+    on_event: &(impl Fn(ScanEvent) + Sync),
+) -> RawScanOutput {
     let roots = default_scan_roots(engine.home_dir());
     let direct_targets = default_direct_targets(engine.home_dir());
-    scan_roots_and_direct(
+    let orphans = InstalledAppsIndex::build_default();
+    scan_roots_and_direct_localized(
         engine,
         &roots,
         &direct_targets,
         ignored_paths,
         min_mb,
+        language,
+        &orphans,
         on_event,
     )
 }
 
+#[allow(dead_code)]
 pub(crate) fn scan_roots_and_direct(
     engine: &RuleEngine,
     roots: &[PathBuf],
     direct_targets: &[PathBuf],
     ignored_paths: &[PathBuf],
     min_mb: u64,
+    on_event: &(impl Fn(ScanEvent) + Sync),
+) -> RawScanOutput {
+    let orphans = InstalledAppsIndex::build_default();
+    scan_roots_and_direct_localized(
+        engine,
+        roots,
+        direct_targets,
+        ignored_paths,
+        min_mb,
+        AppLanguage::En,
+        &orphans,
+        on_event,
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal scanner entrypoint threading scan configuration and orphan index"
+)]
+pub(crate) fn scan_roots_and_direct_localized(
+    engine: &RuleEngine,
+    roots: &[PathBuf],
+    direct_targets: &[PathBuf],
+    ignored_paths: &[PathBuf],
+    min_mb: u64,
+    language: AppLanguage,
+    orphans: &InstalledAppsIndex,
     on_event: &(impl Fn(ScanEvent) + Sync),
 ) -> RawScanOutput {
     let started_at = Instant::now();
@@ -455,6 +547,7 @@ pub(crate) fn scan_roots_and_direct(
 
     let skipped_counter = Arc::new(AtomicU64::new(0));
     let scanned_bytes_counter = Arc::new(AtomicU64::new(0));
+    let hardlinks = Arc::new(HardlinkTracker::default());
 
     let (root_maps, direct_maps) = rayon::join(
         || -> Vec<HashMap<PathBuf, DirStats>> {
@@ -467,6 +560,7 @@ pub(crate) fn scan_roots_and_direct(
                         Arc::clone(&normalized_ignored),
                         Arc::clone(&skipped_counter),
                         Arc::clone(&scanned_bytes_counter),
+                        &hardlinks,
                         on_event,
                     )
                 })
@@ -482,6 +576,7 @@ pub(crate) fn scan_roots_and_direct(
                         Arc::clone(&normalized_ignored),
                         Arc::clone(&skipped_counter),
                         Arc::clone(&scanned_bytes_counter),
+                        &hardlinks,
                         on_event,
                     );
                     (target.clone(), stats)
@@ -506,7 +601,7 @@ pub(crate) fn scan_roots_and_direct(
     let mut items: Vec<ScanItem> = aggregated
         .into_par_iter()
         .filter(|(_, stats)| stats.size_bytes > 0 && stats.size_bytes >= min_bytes)
-        .map(|(dir_path, stats)| build_scan_item(engine, &dir_path, &stats, now))
+        .map(|(dir_path, stats)| build_scan_item(engine, orphans, &dir_path, &stats, now, language))
         .collect();
 
     let item_paths: Vec<PathBuf> = items.iter().map(|i| PathBuf::from(&i.path)).collect();
@@ -530,10 +625,14 @@ pub(crate) fn scan_roots_and_direct(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let (deduplicated_hardlinks, hardlink_saved_bytes) = hardlinks.stats();
+
     RawScanOutput {
         items,
         skipped_permission_count: skipped_counter.load(Ordering::Relaxed),
         started_at,
+        deduplicated_hardlinks,
+        hardlink_saved_bytes,
     }
 }
 
@@ -555,7 +654,22 @@ pub(crate) fn summarize_scan(
         skipped_permission_count,
         duration_ms: u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX),
         ai_available,
+        deduplicated_hardlinks: 0,
+        hardlink_saved_bytes: 0,
     }
+}
+
+#[allow(dead_code)]
+pub(crate) fn summarize_raw(raw: RawScanOutput, ai_available: bool) -> ScanSummary {
+    let mut summary = summarize_scan(
+        raw.items,
+        raw.skipped_permission_count,
+        raw.started_at,
+        ai_available,
+    );
+    summary.deduplicated_hardlinks = raw.deduplicated_hardlinks;
+    summary.hardlink_saved_bytes = raw.hardlink_saved_bytes;
+    summary
 }
 
 fn is_within_cleanable_scope(engine: &RuleEngine, canonical_target: &Path) -> bool {
@@ -594,23 +708,23 @@ pub(crate) fn validate_cleanable_target(
 ) -> Result<PathBuf, &'static str> {
     let candidate = Path::new(raw_path);
     if !candidate.is_absolute() || has_unsafe_raw_path_syntax(candidate) {
-        return Err("Caminho protegido pela política do sistema.");
+        return Err("Path is protected by system safety policy.");
     }
 
     let normalized = normalize_path(candidate);
     if engine.is_protected_or_ancestor(&normalized) {
-        return Err("Caminho protegido pela política do sistema.");
+        return Err("Path is protected by system safety policy.");
     }
 
-    let meta = fs::symlink_metadata(&normalized).map_err(|_| "Item não encontrado no disco.")?;
+    let meta = fs::symlink_metadata(&normalized).map_err(|_| "Item not found on disk.")?;
     if meta.file_type().is_symlink() {
-        return Err("Caminho protegido pela política do sistema.");
+        return Err("Path is protected by system safety policy.");
     }
 
-    let canonical = fs::canonicalize(&normalized).map_err(|_| "Item não encontrado no disco.")?;
+    let canonical = fs::canonicalize(&normalized).map_err(|_| "Item not found on disk.")?;
     if engine.is_protected_or_ancestor(&canonical) || !is_within_cleanable_scope(engine, &canonical)
     {
-        return Err("Caminho protegido pela política do sistema.");
+        return Err("Path is protected by system safety policy.");
     }
 
     Ok(canonical)
@@ -755,7 +869,11 @@ pub(crate) fn dir_disk_size(path: &Path) -> u64 {
     }
 
     let mut total = 0_u64;
-    for entry_result in WalkDir::new(path).skip_hidden(false).follow_links(false) {
+    for entry_result in WalkDir::new(path)
+        .parallelism(Parallelism::Serial)
+        .skip_hidden(false)
+        .follow_links(false)
+    {
         let Ok(entry) = entry_result else {
             continue;
         };
@@ -782,6 +900,7 @@ fn scan_single_root(
     ignored_paths: Arc<Vec<PathBuf>>,
     skipped_counter: Arc<AtomicU64>,
     scanned_bytes_counter: Arc<AtomicU64>,
+    hardlinks: &HardlinkTracker,
     on_event: &(impl Fn(ScanEvent) + Sync),
 ) -> HashMap<PathBuf, DirStats> {
     let engine_ref = engine.clone();
@@ -789,6 +908,7 @@ fn scan_single_root(
     let root_path = root.to_path_buf();
 
     let walker = WalkDirGeneric::<(Option<Arc<PathBuf>>, Option<Arc<PathBuf>>)>::new(root)
+        .parallelism(Parallelism::Serial)
         .follow_links(false)
         .skip_hidden(false)
         .process_read_dir(move |_depth, dir_path, read_dir_state, children| {
@@ -882,6 +1002,9 @@ fn scan_single_root(
         };
 
         let size = effective_file_size(&meta);
+        if !hardlinks.record_or_skip(&meta, size) {
+            continue;
+        }
         let mtime = meta.modified().ok();
         let file_path = entry.path();
         total_root_bytes = total_root_bytes.saturating_add(size);
@@ -911,12 +1034,14 @@ fn scan_direct_target(
     ignored_paths: Arc<Vec<PathBuf>>,
     skipped_counter: Arc<AtomicU64>,
     scanned_bytes_counter: Arc<AtomicU64>,
+    hardlinks: &HardlinkTracker,
     on_event: &(impl Fn(ScanEvent) + Sync),
 ) -> DirStats {
     let engine_ref = engine.clone();
     let skipped_in_walk = Arc::clone(&skipped_counter);
 
     let walker = WalkDir::new(target)
+        .parallelism(Parallelism::Serial)
         .follow_links(false)
         .skip_hidden(false)
         .process_read_dir(move |_depth, _dir_path, _state, children| {
@@ -985,6 +1110,9 @@ fn scan_direct_target(
         };
 
         let size = effective_file_size(&meta);
+        if !hardlinks.record_or_skip(&meta, size) {
+            continue;
+        }
         stats.record_file(target, &entry.path(), size, meta.modified().ok());
     }
 
@@ -998,11 +1126,29 @@ fn scan_direct_target(
     stats
 }
 
+pub(crate) fn orphan_reason(language: AppLanguage) -> &'static str {
+    match language {
+        AppLanguage::En => "Leftover data from an uninstalled app.",
+        AppLanguage::PtBr => "Dados residuais de um app desinstalado.",
+        AppLanguage::Es => "Datos residuales de una app desinstalada.",
+    }
+}
+
+pub(crate) fn unknown_subitem_reason(language: AppLanguage) -> &'static str {
+    match language {
+        AppLanguage::En => "Subfolder without a known rule — review before removing.",
+        AppLanguage::PtBr => "Subpasta sem regra conhecida — revise antes de remover.",
+        AppLanguage::Es => "Subcarpeta sin regla conocida — revisa antes de eliminar.",
+    }
+}
+
 fn build_scan_item(
     engine: &RuleEngine,
+    orphans: &InstalledAppsIndex,
     dir_path: &Path,
     stats: &DirStats,
     now: SystemTime,
+    language: AppLanguage,
 ) -> ScanItem {
     let path_str = dir_path.to_string_lossy().into_owned();
     let fallback_name = dir_path.file_name().map_or_else(
@@ -1012,12 +1158,19 @@ fn build_scan_item(
     let days_since_modified = days_since(stats.latest_modified, now);
 
     let matched_rule = engine.classify_path(dir_path);
-    let subitems = build_subitems(
-        dir_path,
-        stats,
-        now,
-        matched_rule.map(|r| (r.risk, r.reason.as_str())),
-    );
+    let is_orphan = matched_rule.is_none() && orphans.is_likely_orphan(dir_path, engine.home_dir());
+    let orphan_in_caches = is_orphan && {
+        let caches_dir = normalize_path(&engine.home_dir().join("Library/Caches"));
+        dir_path
+            .parent()
+            .is_some_and(|parent| paths_equal_platform(&normalize_path(parent), &caches_dir))
+    };
+
+    let parent_hint = matched_rule
+        .map(|r| (r.risk, r.localized_reason(language)))
+        .or_else(|| orphan_in_caches.then(|| (RiskLevel::Baixo, orphan_reason(language))));
+
+    let subitems = build_subitems(dir_path, stats, now, parent_hint, language);
     let top_extensions = build_top_extensions(stats);
 
     if let Some(rule) = matched_rule {
@@ -1038,13 +1191,43 @@ fn build_scan_item(
             file_count: stats.file_count,
             days_since_modified,
             risk,
-            reason: rule.reason.clone(),
+            reason: rule.localized_reason(language).to_string(),
             rule_id: Some(rule.id.clone()),
             ai_classified: false,
             selected,
             subitems,
             cleanable_bytes,
             top_extensions,
+            is_orphan_app: false,
+        };
+    }
+
+    if is_orphan {
+        let has_high_sub = subitems.iter().any(|s| matches!(s.risk, RiskLevel::Alto));
+        let risk = if orphan_in_caches && !has_high_sub {
+            RiskLevel::Baixo
+        } else {
+            RiskLevel::Medio
+        };
+        let selected = false;
+        let cleanable_bytes = compute_cleanable_bytes(risk, stats.size_bytes, &subitems);
+        return ScanItem {
+            id: format!("orphan:{path_str}"),
+            name: fallback_name,
+            path: path_str,
+            category: "orphan".to_string(),
+            size_bytes: stats.size_bytes,
+            file_count: stats.file_count,
+            days_since_modified,
+            risk,
+            reason: orphan_reason(language).to_string(),
+            rule_id: None,
+            ai_classified: false,
+            selected,
+            subitems,
+            cleanable_bytes,
+            top_extensions,
+            is_orphan_app: true,
         };
     }
 
@@ -1058,13 +1241,14 @@ fn build_scan_item(
         file_count: stats.file_count,
         days_since_modified,
         risk: RiskLevel::Alto,
-        reason: summarize_unknown_subitems(&subitems),
+        reason: summarize_unknown_subitems(&subitems, language),
         rule_id: None,
         ai_classified: false,
         selected: false,
         subitems,
         cleanable_bytes,
         top_extensions,
+        is_orphan_app: false,
     }
 }
 
@@ -1073,6 +1257,7 @@ fn build_subitems(
     stats: &DirStats,
     now: SystemTime,
     parent_rule: Option<(RiskLevel, &str)>,
+    language: AppLanguage,
 ) -> Vec<ScanSubItem> {
     let mut candidates: Vec<(PathBuf, &ChildStats)> = Vec::new();
 
@@ -1123,19 +1308,20 @@ fn build_subitems(
                 |rel| rel.to_string_lossy().replace('\\', "/"),
             );
 
-            let (risk, reason, safe_to_clean) = match classify_subpath(&rel_name) {
-                Some((r, why, safe)) => (r, why.to_string(), safe),
-                None => match parent_rule {
-                    Some((RiskLevel::Baixo, parent_reason)) => {
-                        (RiskLevel::Baixo, parent_reason.to_string(), true)
-                    }
-                    _ => (
-                        RiskLevel::Alto,
-                        "Subpasta sem regra conhecida — revise antes de remover.".to_string(),
-                        false,
-                    ),
-                },
-            };
+            let (risk, reason, safe_to_clean) =
+                match classify_subpath_localized(&rel_name, language) {
+                    Some((r, why, safe)) => (r, why.to_string(), safe),
+                    None => match parent_rule {
+                        Some((RiskLevel::Baixo, parent_reason)) => {
+                            (RiskLevel::Baixo, parent_reason.to_string(), true)
+                        }
+                        _ => (
+                            RiskLevel::Alto,
+                            unknown_subitem_reason(language).to_string(),
+                            false,
+                        ),
+                    },
+                };
 
             ScanSubItem {
                 name: rel_name,
@@ -1191,18 +1377,29 @@ pub(crate) fn compute_cleanable_bytes(
         .sum()
 }
 
-fn summarize_unknown_subitems(subitems: &[ScanSubItem]) -> String {
+pub(crate) fn summarize_unknown_subitems(
+    subitems: &[ScanSubItem],
+    language: AppLanguage,
+) -> String {
     if subitems.is_empty() {
-        return "Pasta sem regra conhecida.".to_string();
+        return match language {
+            AppLanguage::En => "Folder without a known rule.".to_string(),
+            AppLanguage::PtBr => "Pasta sem regra conhecida.".to_string(),
+            AppLanguage::Es => "Carpeta sin regla conocida.".to_string(),
+        };
     }
     let summary_parts: Vec<String> = subitems
         .iter()
         .take(2)
         .map(|sub| format!("{} ({})", sub.name, format_human_bytes(sub.size_bytes)))
         .collect();
-    format!("Principais subpastas: {}.", summary_parts.join(", "))
+    let joined = summary_parts.join(", ");
+    match language {
+        AppLanguage::En => format!("Top subfolders: {joined}."),
+        AppLanguage::PtBr => format!("Principais subpastas: {joined}."),
+        AppLanguage::Es => format!("Subcarpetas principales: {joined}."),
+    }
 }
-
 fn format_human_bytes(bytes: u64) -> String {
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
     const MIB: f64 = 1024.0 * 1024.0;
@@ -1594,7 +1791,173 @@ mod tests {
 
         let parent_dir_traversal = format!("{}/../Desktop", app_support.to_string_lossy());
         assert!(validate_cleanable_target(&engine, &parent_dir_traversal).is_err());
-
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hardlink_deduplication_counts_linked_file_once() {
+        let root = unique_temp_dir("hardlink_dedup");
+        let target_dir = root.join("Library/Caches/HardlinkApp");
+        fs::create_dir_all(&target_dir).expect("create hardlink dir");
+
+        let original = target_dir.join("blob.bin");
+        let linked = target_dir.join("blob_link.bin");
+        fs::write(&original, vec![7_u8; 2 * 1024 * 1024]).expect("write blob");
+        fs::hard_link(&original, &linked).expect("create hardlink");
+        let expected_size = effective_file_size(&fs::metadata(&original).expect("meta"));
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let output = scan_with_engine(&engine, 1, &|_| {});
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(output.items.len(), 1);
+        assert_eq!(output.items[0].size_bytes, expected_size);
+        assert_eq!(output.deduplicated_hardlinks, 1);
+        assert_eq!(output.hardlink_saved_bytes, expected_size);
+
+        let summary = summarize_raw(output, false);
+        assert_eq!(summary.deduplicated_hardlinks, 1);
+        assert_eq!(summary.hardlink_saved_bytes, expected_size);
+    }
+
+    #[test]
+    fn known_rules_and_subpaths_localize_across_all_languages() {
+        let root = unique_temp_dir("localize_all");
+        let brew = root.join("Library/Caches/Homebrew");
+        let steam_common = root.join("Library/Application Support/Steam/steamapps/common/Game");
+        let steam_shader = root.join("Library/Application Support/Steam/steamapps/shadercache/1");
+        for dir in [&brew, &steam_common, &steam_shader] {
+            fs::create_dir_all(dir).expect("create dir");
+        }
+        fs::write(brew.join("pkg.tar"), vec![1_u8; 2 * 1024 * 1024]).expect("write brew");
+        fs::write(steam_common.join("g.pak"), vec![1_u8; 2 * 1024 * 1024]).expect("write game");
+        fs::write(steam_shader.join("s.bin"), vec![1_u8; 2 * 1024 * 1024]).expect("write shader");
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let en = scan_with_engine_localized(&engine, &[], 1, AppLanguage::En, &|_| {});
+        let pt = scan_with_engine_localized(&engine, &[], 1, AppLanguage::PtBr, &|_| {});
+        let es = scan_with_engine_localized(&engine, &[], 1, AppLanguage::Es, &|_| {});
+        let _ = fs::remove_dir_all(&root);
+
+        let brew_reason = |out: &RawScanOutput| {
+            out.items
+                .iter()
+                .find(|i| i.rule_id.as_deref() == Some("homebrew"))
+                .expect("homebrew item")
+                .reason
+                .clone()
+        };
+        let shader_reason = |out: &RawScanOutput| {
+            out.items
+                .iter()
+                .find(|i| i.name == "Steam")
+                .expect("steam item")
+                .subitems
+                .iter()
+                .find(|s| s.name == "steamapps/shadercache")
+                .expect("shader subitem")
+                .reason
+                .clone()
+        };
+
+        assert_ne!(brew_reason(&en), brew_reason(&pt));
+        assert_ne!(brew_reason(&en), brew_reason(&es));
+        assert_ne!(brew_reason(&pt), brew_reason(&es));
+
+        assert_ne!(shader_reason(&en), shader_reason(&pt));
+        assert_ne!(shader_reason(&en), shader_reason(&es));
+        assert_ne!(shader_reason(&pt), shader_reason(&es));
+    }
+
+    #[test]
+    fn orphan_app_folders_are_tagged_and_localized() {
+        let root = unique_temp_dir("orphan_tag");
+        let orphan_cache = root.join("Library/Caches/com.oldvendor.deletedapp");
+        let orphan_support = root.join("Library/Application Support/com.oldvendor.deletedapp");
+        fs::create_dir_all(&orphan_cache).expect("create orphan cache");
+        fs::create_dir_all(&orphan_support).expect("create orphan support");
+        fs::write(orphan_cache.join("cache.dat"), vec![1_u8; 2 * 1024 * 1024])
+            .expect("write orphan cache");
+        fs::write(orphan_support.join("data.dat"), vec![1_u8; 2 * 1024 * 1024])
+            .expect("write orphan support");
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let roots = default_scan_roots(engine.home_dir());
+        let direct = default_direct_targets(engine.home_dir());
+        let empty_index = InstalledAppsIndex::default();
+        let output_empty = scan_roots_and_direct_localized(
+            &engine,
+            &roots,
+            &direct,
+            &[],
+            1,
+            AppLanguage::En,
+            &empty_index,
+            &|_| {},
+        );
+        assert!(
+            output_empty.items.iter().all(|i| !i.is_orphan_app),
+            "empty installed apps index must fail closed and tag no orphans"
+        );
+
+        let apps_dir = root.join("Applications");
+        let sample_app = apps_dir.join("ExistingApp.app/Contents");
+        fs::create_dir_all(&sample_app).expect("create sample app");
+        fs::write(
+            sample_app.join("Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundleIdentifier</key><string>com.example.existingapp</string>
+<key>CFBundleName</key><string>ExistingApp</string>
+</dict></plist>"#,
+        )
+        .expect("write sample plist");
+        let populated_index = InstalledAppsIndex::build_from_dirs(&[apps_dir]);
+
+        let output = scan_roots_and_direct_localized(
+            &engine,
+            &roots,
+            &direct,
+            &[],
+            1,
+            AppLanguage::En,
+            &populated_index,
+            &|_| {},
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let cache_item = output
+            .items
+            .iter()
+            .find(|i| i.path.contains("Library/Caches/com.oldvendor.deletedapp"))
+            .expect("orphan cache item");
+        assert!(cache_item.is_orphan_app);
+        assert_eq!(cache_item.category, "orphan");
+        assert_eq!(cache_item.risk, RiskLevel::Baixo);
+        assert!(
+            !cache_item.selected,
+            "heuristic orphan cache match must require explicit user opt-in"
+        );
+        assert_eq!(cache_item.reason, "Leftover data from an uninstalled app.");
+
+        let support_item = output
+            .items
+            .iter()
+            .find(|i| {
+                i.path
+                    .contains("Library/Application Support/com.oldvendor.deletedapp")
+            })
+            .expect("orphan support item");
+        assert!(support_item.is_orphan_app);
+        assert_eq!(support_item.category, "orphan");
+        assert_eq!(support_item.risk, RiskLevel::Medio);
+        assert!(!support_item.selected);
+        assert_eq!(
+            support_item.reason,
+            "Leftover data from an uninstalled app."
+        );
     }
 }

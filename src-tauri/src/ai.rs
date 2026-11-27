@@ -1,7 +1,7 @@
 //! AI classification client supporting local Ollama and optional external HTTPS APIs.
 
 use std::collections::HashMap;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +24,14 @@ const DEFAULT_OLLAMA_MODEL: &str = "auto";
 const DEFAULT_EXTERNAL_ENDPOINT: &str = "https://api.openai.com/v1/chat/completions";
 const DEFAULT_EXTERNAL_MODEL: &str = "gpt-4o-mini";
 const DEFAULT_TIMEOUT_MS: u64 = 20_000;
+const BATCH_MIN_TIMEOUT_MS: u64 = 25_000;
+const BATCH_MAX_TIMEOUT_MS: u64 = 120_000;
+const OLLAMA_SINGLE_NUM_PREDICT: u32 = 512;
+const OLLAMA_BATCH_TOKENS_PER_ITEM: u32 = 320;
+const OLLAMA_BATCH_MIN_NUM_PREDICT: u32 = 512;
+const OLLAMA_BATCH_MAX_NUM_PREDICT: u32 = 2_560;
+const BATCH_MAX_SUBFOLDERS: usize = 4;
+const BATCH_MAX_EXTENSIONS: usize = 4;
 const MAX_AI_CACHE_ENTRIES: usize = 256;
 const CACHE_SIZE_TOLERANCE_BYTES: u64 = 1024 * 1024;
 const CACHE_FILE_COUNT_TOLERANCE: u64 = 5;
@@ -31,8 +39,8 @@ const CACHE_FILE_COUNT_TOLERANCE: u64 = 5;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum AppLanguage {
-    #[default]
     PtBr,
+    #[default]
     En,
     Es,
 }
@@ -86,6 +94,8 @@ pub struct AiConfig {
     pub dev_project_roots: Vec<String>,
     #[serde(default)]
     pub dev_roots_initialized: bool,
+    #[serde(default)]
+    pub dev_tools_enabled: bool,
 }
 
 fn default_low_disk_alert_enabled() -> bool {
@@ -113,6 +123,7 @@ impl fmt::Debug for AiConfig {
             .field("low_disk_alert_enabled", &self.low_disk_alert_enabled)
             .field("dev_project_roots", &self.dev_project_roots)
             .field("dev_roots_initialized", &self.dev_roots_initialized)
+            .field("dev_tools_enabled", &self.dev_tools_enabled)
             .finish()
     }
 }
@@ -121,7 +132,7 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             provider: AiProvider::Ollama,
-            language: AppLanguage::PtBr,
+            language: AppLanguage::En,
             min_mb: DEFAULT_MIN_MB,
             ollama_endpoint: DEFAULT_OLLAMA_ENDPOINT.to_string(),
             ollama_model: DEFAULT_OLLAMA_MODEL.to_string(),
@@ -133,6 +144,7 @@ impl Default for AiConfig {
             low_disk_alert_enabled: true,
             dev_project_roots: Vec::new(),
             dev_roots_initialized: false,
+            dev_tools_enabled: false,
         }
     }
 }
@@ -333,6 +345,12 @@ pub struct AiMetadataInput<'a> {
     pub extensions: &'a [AiExtensionEvidence<'a>],
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct BatchAiItem<'a> {
+    pub key: &'a str,
+    pub input: AiMetadataInput<'a>,
+}
+
 #[derive(Debug, Error)]
 pub enum AiError {
     #[error("invalid AI endpoint URL: {0}")]
@@ -362,6 +380,11 @@ struct OllamaModelInfo {
     name: String,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+struct OllamaOptions {
+    num_predict: u32,
+}
+
 #[derive(Debug, Serialize)]
 struct OllamaGenerateRequest<'a> {
     model: &'a str,
@@ -370,6 +393,7 @@ struct OllamaGenerateRequest<'a> {
     format: &'a str,
     think: bool,
     keep_alive: &'a str,
+    options: OllamaOptions,
 }
 
 #[derive(Debug, Serialize)]
@@ -427,7 +451,7 @@ struct RawAiSubfolderVerdict {
     name: String,
     risk: RiskLevel,
     reason: String,
-    #[serde(default)]
+    #[serde(default, alias = "safe_to_clean")]
     safe_to_clean: bool,
 }
 
@@ -437,6 +461,32 @@ struct RawAiClassification {
     reason: String,
     #[serde(default)]
     subfolders: Vec<RawAiSubfolderVerdict>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBatchResponse {
+    results: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawBatchEntry {
+    key: String,
+    #[serde(default)]
+    risk: Option<String>,
+    reason: String,
+    #[serde(default)]
+    subfolders: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RawBatchSubfolderVerdict {
+    name: String,
+    #[serde(default)]
+    risk: Option<String>,
+    reason: String,
+    #[serde(default, alias = "safe_to_clean")]
+    safe_to_clean: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -498,7 +548,7 @@ impl AiClient {
                 provider: AiProvider::Disabled,
                 endpoint: String::new(),
                 model: String::new(),
-                reason: Some("IA desativada — usando apenas regras locais.".to_string()),
+                reason: Some("AI disabled — using local rules only.".to_string()),
             },
             AiProvider::ExternalApi => {
                 if let Err(err) = validate_config(config) {
@@ -543,8 +593,7 @@ impl AiClient {
                 endpoint: config.ollama_endpoint.clone(),
                 model: config.ollama_model.clone(),
                 reason: Some(
-                    "Nenhum modelo instalado no Ollama. Execute 'ollama pull <modelo>'."
-                        .to_string(),
+                    "No models installed in Ollama. Run 'ollama pull <model>'.".to_string(),
                 ),
             };
         };
@@ -573,6 +622,46 @@ impl AiClient {
                 self.classify_with_ollama(config, model, &user_prompt).await
             }
             AiProvider::ExternalApi => self.classify_with_external_api(config, &user_prompt).await,
+        }
+    }
+
+    pub async fn classify_metadata_batch(
+        &self,
+        config: &AiConfig,
+        resolved_model: Option<&str>,
+        items: &[BatchAiItem<'_>],
+    ) -> HashMap<String, AiClassification> {
+        if items.is_empty() || config.provider == AiProvider::Disabled {
+            return HashMap::new();
+        }
+        if let [single] = items {
+            let mut map = HashMap::new();
+            if let Some(classification) = self
+                .classify_metadata(config, resolved_model, single.input)
+                .await
+            {
+                map.insert(single.key.to_string(), classification);
+            }
+            return map;
+        }
+
+        let language = items
+            .first()
+            .map_or(config.language, |item| item.input.language);
+        let user_prompt = build_batch_metadata_prompt(items, language);
+
+        match config.provider {
+            AiProvider::Disabled => HashMap::new(),
+            AiProvider::Ollama => {
+                let model = resolved_model.unwrap_or(config.ollama_model.trim());
+                let num_predict = ollama_batch_num_predict(items.len());
+                self.classify_batch_with_ollama(config, model, &user_prompt, num_predict)
+                    .await
+            }
+            AiProvider::ExternalApi => {
+                self.classify_batch_with_external_api(config, &user_prompt)
+                    .await
+            }
         }
     }
 
@@ -621,6 +710,9 @@ impl AiClient {
             format: "json",
             think: false,
             keep_alive: "30s",
+            options: OllamaOptions {
+                num_predict: OLLAMA_SINGLE_NUM_PREDICT,
+            },
         })
         .ok()?;
 
@@ -691,6 +783,136 @@ impl AiClient {
         let parsed: OpenAiChatResponse = serde_json::from_slice(&bytes).ok()?;
         let content = parsed.choices.into_iter().next()?.message.content?;
         parse_classification_json(&content)
+    }
+
+    async fn classify_batch_with_ollama(
+        &self,
+        config: &AiConfig,
+        model: &str,
+        prompt: &str,
+        num_predict: u32,
+    ) -> HashMap<String, AiClassification> {
+        if model.trim().is_empty() || model.eq_ignore_ascii_case("auto") {
+            return HashMap::new();
+        }
+        let Ok(base_url) = validate_loopback_endpoint(&config.ollama_endpoint) else {
+            return HashMap::new();
+        };
+        let Ok(generate_url) = base_url.join("api/generate") else {
+            return HashMap::new();
+        };
+
+        let Ok(body) = serde_json::to_vec(&OllamaGenerateRequest {
+            model: model.trim(),
+            prompt,
+            stream: false,
+            format: "json",
+            think: false,
+            keep_alive: "30s",
+            options: OllamaOptions { num_predict },
+        }) else {
+            return HashMap::new();
+        };
+
+        let timeout = Duration::from_millis(
+            config
+                .timeout_ms
+                .clamp(BATCH_MIN_TIMEOUT_MS, BATCH_MAX_TIMEOUT_MS),
+        );
+        let Ok(response) = self
+            .http
+            .post(generate_url)
+            .header("content-type", "application/json")
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+        else {
+            return HashMap::new();
+        };
+
+        if !response.status().is_success() {
+            return HashMap::new();
+        }
+
+        let Ok(bytes) = response.bytes().await else {
+            return HashMap::new();
+        };
+        let Ok(outer) = serde_json::from_slice::<OllamaGenerateResponse>(&bytes) else {
+            return HashMap::new();
+        };
+        parse_batch_classification_json(&outer.response)
+    }
+
+    async fn classify_batch_with_external_api(
+        &self,
+        config: &AiConfig,
+        user_prompt: &str,
+    ) -> HashMap<String, AiClassification> {
+        if validate_config(config).is_err() {
+            return HashMap::new();
+        }
+        let Ok(endpoint) = validate_https_endpoint(&config.external_endpoint) else {
+            return HashMap::new();
+        };
+
+        let Ok(body) = serde_json::to_vec(&OpenAiChatRequest {
+            model: config.external_model.trim(),
+            temperature: 0.0,
+            response_format: OpenAiResponseFormat {
+                format_type: "json_object",
+            },
+            messages: [
+                OpenAiMessage {
+                    role: "system",
+                    content: "You analyze real macOS directory telemetry (subfolders and extensions) for safe disk cleanup. Classify every listed folder using ONLY observed evidence. Reply strictly with JSON: {\"results\":[{\"key\":\"exact item key\",\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"short 1-sentence reason in requested language\",\"subfolders\":[{\"name\":\"exact subfolder name\",\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"short reason in requested language\",\"safe_to_clean\":boolean}]}]}",
+                },
+                OpenAiMessage {
+                    role: "user",
+                    content: user_prompt,
+                },
+            ],
+        }) else {
+            return HashMap::new();
+        };
+
+        let timeout = Duration::from_millis(
+            config
+                .timeout_ms
+                .clamp(BATCH_MIN_TIMEOUT_MS, BATCH_MAX_TIMEOUT_MS),
+        );
+        let Ok(response) = self
+            .http
+            .post(endpoint)
+            .bearer_auth(config.external_api_key.trim())
+            .header("content-type", "application/json")
+            .body(body)
+            .timeout(timeout)
+            .send()
+            .await
+        else {
+            return HashMap::new();
+        };
+
+        if !response.status().is_success() {
+            return HashMap::new();
+        }
+
+        let Ok(bytes) = response.bytes().await else {
+            return HashMap::new();
+        };
+        let Ok(parsed) = serde_json::from_slice::<OpenAiChatResponse>(&bytes) else {
+            return HashMap::new();
+        };
+        let Some(content) = parsed
+            .choices
+            .into_iter()
+            .next()
+            .and_then(|choice| choice.message.content)
+        else {
+            return HashMap::new();
+        };
+        parse_batch_classification_json(&content)
     }
 }
 /// Normalizes, deduplicates, and filters ignored paths to valid absolute paths.
@@ -798,20 +1020,20 @@ pub(crate) fn resolve_ollama_model(installed: &[String], requested: &str) -> Opt
 
 fn build_metadata_prompt(input: AiMetadataInput<'_>) -> String {
     let subfolder_lines = if input.subfolders.is_empty() {
-        "  (nenhuma subpasta relevante)".to_string()
+        "  (no relevant subfolders)".to_string()
     } else {
         input
             .subfolders
             .iter()
             .map(|sub| {
                 let tag = match sub.known_risk {
-                    Some(RiskLevel::Baixo) => "regra:baixo",
-                    Some(RiskLevel::Medio) => "regra:medio",
-                    Some(RiskLevel::Alto) => "regra:alto",
-                    None => "desconhecido",
+                    Some(RiskLevel::Baixo) => "rule:baixo",
+                    Some(RiskLevel::Medio) => "rule:medio",
+                    Some(RiskLevel::Alto) => "rule:alto",
+                    None => "unknown",
                 };
                 format!(
-                    "  - {}: {} ({} arq, {}d) [{}]",
+                    "  - {}: {} ({} files, {}d) [{}]",
                     sub.name,
                     format_mb_gb(sub.size_bytes),
                     sub.file_count,
@@ -824,14 +1046,14 @@ fn build_metadata_prompt(input: AiMetadataInput<'_>) -> String {
     };
 
     let ext_summary = if input.extensions.is_empty() {
-        "nenhuma".to_string()
+        "none".to_string()
     } else {
         input
             .extensions
             .iter()
             .map(|ext| {
                 format!(
-                    "{} ({}, {} arq)",
+                    "{} ({}, {} files)",
                     ext.ext,
                     format_mb_gb(ext.size_bytes),
                     ext.file_count
@@ -847,7 +1069,7 @@ fn build_metadata_prompt(input: AiMetadataInput<'_>) -> String {
          Do NOT write vague generic summaries; explicitly cite the real subfolder names and weights. \
          Write all explanations in {lang}. Return valid JSON:\n\
          {{\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"concise summary in {lang} citing real subfolders\",\"subfolders\":[{{\"name\":\"exact subfolder name\",\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"short explanation in {lang}\",\"safeToClean\":true|false}}]}}\n\
-         Rules: keep [regra:alto] subfolders as alto and safeToClean=false. Never guess baixo if uncertain.\n\n\
+         Rules: keep [rule:alto] subfolders as alto and safeToClean=false. Never guess baixo if uncertain.\n\n\
          Folder: {} ({})\nCategory: {}\nTotal: {} | Files: {} | Age: {}d\nTop extensions: {}\nObserved subfolders:\n{}",
         input.name,
         input.relative_path,
@@ -858,6 +1080,91 @@ fn build_metadata_prompt(input: AiMetadataInput<'_>) -> String {
         ext_summary,
         subfolder_lines
     )
+}
+
+#[must_use]
+fn ollama_batch_num_predict(item_count: usize) -> u32 {
+    u32::try_from(item_count)
+        .unwrap_or(u32::MAX)
+        .saturating_mul(OLLAMA_BATCH_TOKENS_PER_ITEM)
+        .clamp(OLLAMA_BATCH_MIN_NUM_PREDICT, OLLAMA_BATCH_MAX_NUM_PREDICT)
+}
+
+pub(crate) fn build_batch_metadata_prompt(
+    items: &[BatchAiItem<'_>],
+    language: AppLanguage,
+) -> String {
+    let lang = language.prompt_name();
+    let mut prompt = String::with_capacity(512 + items.len() * 256);
+    let _ = writeln!(
+        prompt,
+        "Analyze these macOS directories using ONLY the observed filesystem evidence below. \
+         Write every reason as 1 short sentence in {lang}, citing observed subfolder names when present. \
+         Rules: keep [rule:alto] subfolders as alto with safe_to_clean=false. Never guess baixo if uncertain. \
+         Return a single JSON object:\n\
+         {{\"results\":[{{\"key\":\"...\",\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"short 1-sentence reason in {lang}\",\"subfolders\":[{{\"name\":\"...\",\"risk\":\"baixo\"|\"medio\"|\"alto\",\"reason\":\"short reason in {lang}\",\"safe_to_clean\":true|false}}]}}]}}\n"
+    );
+
+    for item in items {
+        let input = item.input;
+        let _ = writeln!(
+            prompt,
+            "- key={} | name={} | path={} | cat={} | size={} | files={} | age={}d",
+            item.key,
+            input.name,
+            input.relative_path,
+            input.category,
+            format_mb_gb(input.size_bytes),
+            input.file_count,
+            input.days_since_modified,
+        );
+
+        if !input.subfolders.is_empty() {
+            let subs = input
+                .subfolders
+                .iter()
+                .take(BATCH_MAX_SUBFOLDERS)
+                .map(|sub| {
+                    let tag = match sub.known_risk {
+                        Some(RiskLevel::Baixo) => "rule:baixo",
+                        Some(RiskLevel::Medio) => "rule:medio",
+                        Some(RiskLevel::Alto) => "rule:alto",
+                        None => "unknown",
+                    };
+                    format!(
+                        "{} ({}, {} files, {}d, {})",
+                        sub.name,
+                        format_mb_gb(sub.size_bytes),
+                        sub.file_count,
+                        sub.days_since_modified,
+                        tag
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("; ");
+            let _ = writeln!(prompt, "  subfolders: {subs}");
+        }
+
+        if !input.extensions.is_empty() {
+            let exts = input
+                .extensions
+                .iter()
+                .take(BATCH_MAX_EXTENSIONS)
+                .map(|ext| {
+                    format!(
+                        "{} ({}, {} files)",
+                        ext.ext,
+                        format_mb_gb(ext.size_bytes),
+                        ext.file_count
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(prompt, "  extensions: {exts}");
+        }
+    }
+
+    prompt
 }
 
 fn format_mb_gb(bytes: u64) -> String {
@@ -880,16 +1187,58 @@ fn model_matches(installed: &str, requested: &str) -> bool {
             .is_some_and(|base| base == req)
 }
 
-fn parse_classification_json(raw: &str) -> Option<AiClassification> {
-    let trimmed = raw
-        .trim()
-        .strip_prefix("```json")
-        .or_else(|| raw.trim().strip_prefix("```"))
-        .unwrap_or(raw.trim());
-    let cleaned = trimmed.strip_suffix("```").unwrap_or(trimmed).trim();
+fn strip_think_blocks(raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0_usize;
 
-    let parsed: RawAiClassification = serde_json::from_str(cleaned).ok().or_else(|| {
-        find_json_objects(cleaned)
+    while let Some(rel_start) = lower[cursor..].find("<think>") {
+        let start = cursor + rel_start;
+        out.push_str(&raw[cursor..start]);
+        let search_from = start + "<think>".len();
+        if let Some(rel_end) = lower[search_from..].find("</think>") {
+            cursor = search_from + rel_end + "</think>".len();
+        } else {
+            cursor = search_from;
+            break;
+        }
+    }
+    out.push_str(&raw[cursor..]);
+    out
+}
+
+fn clean_model_json_output(raw: &str) -> String {
+    let without_think = strip_think_blocks(raw);
+    let trimmed = without_think.trim();
+    let unfenced = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```JSON"))
+        .or_else(|| trimmed.strip_prefix("```"))
+        .unwrap_or(trimmed);
+    unfenced
+        .strip_suffix("```")
+        .unwrap_or(unfenced)
+        .trim()
+        .to_string()
+}
+
+fn parse_risk_level_fallback(raw: Option<&str>) -> RiskLevel {
+    let Some(value) = raw.map(str::trim) else {
+        return RiskLevel::Medio;
+    };
+    match value.to_lowercase().as_str() {
+        "baixo" | "low" | "safe" => RiskLevel::Baixo,
+        "medio" | "médio" | "medium" | "moderate" => RiskLevel::Medio,
+        "alto" | "high" | "caution" => RiskLevel::Alto,
+        _ => RiskLevel::Medio,
+    }
+}
+
+fn parse_classification_json(raw: &str) -> Option<AiClassification> {
+    let cleaned = clean_model_json_output(raw);
+
+    let parsed: RawAiClassification = serde_json::from_str(&cleaned).ok().or_else(|| {
+        find_json_objects(&cleaned)
             .into_iter()
             .find_map(|slice| serde_json::from_str::<RawAiClassification>(slice).ok())
     })?;
@@ -917,7 +1266,86 @@ fn parse_classification_json(raw: &str) -> Option<AiClassification> {
     })
 }
 
+fn extract_batch_entries(cleaned: &str) -> Option<Vec<serde_json::Value>> {
+    if let Ok(parsed) = serde_json::from_str::<RawBatchResponse>(cleaned) {
+        return Some(parsed.results);
+    }
+    if let Ok(array) = serde_json::from_str::<Vec<serde_json::Value>>(cleaned) {
+        return Some(array);
+    }
+    if let Some(parsed) = find_json_objects(cleaned)
+        .into_iter()
+        .find_map(|slice| serde_json::from_str::<RawBatchResponse>(slice).ok())
+    {
+        return Some(parsed.results);
+    }
+    find_json_arrays(cleaned)
+        .into_iter()
+        .find_map(|slice| serde_json::from_str::<Vec<serde_json::Value>>(slice).ok())
+}
+
+/// Parses a single-request batched AI JSON response into a key-indexed classification map.
+#[must_use]
+pub fn parse_batch_classification_json(raw: &str) -> HashMap<String, AiClassification> {
+    let cleaned = clean_model_json_output(raw);
+    let Some(raw_entries) = extract_batch_entries(&cleaned) else {
+        return HashMap::new();
+    };
+
+    let mut results = HashMap::with_capacity(raw_entries.len());
+    for entry_val in raw_entries {
+        let Ok(entry) = serde_json::from_value::<RawBatchEntry>(entry_val) else {
+            continue;
+        };
+        let key = entry.key.trim();
+        let reason = entry.reason.trim();
+        if key.is_empty() || reason.is_empty() {
+            continue;
+        }
+
+        let risk = parse_risk_level_fallback(entry.risk.as_deref());
+        let subfolders = entry
+            .subfolders
+            .into_iter()
+            .filter_map(|sub_val| {
+                let sub = serde_json::from_value::<RawBatchSubfolderVerdict>(sub_val).ok()?;
+                let name = sub.name.trim();
+                let sub_reason = sub.reason.trim();
+                if name.is_empty() || sub_reason.is_empty() {
+                    return None;
+                }
+                let sub_risk = parse_risk_level_fallback(sub.risk.as_deref());
+                Some(AiSubfolderVerdict {
+                    name: name.to_string(),
+                    risk: sub_risk,
+                    reason: sub_reason.to_string(),
+                    safe_to_clean: sub.safe_to_clean && matches!(sub_risk, RiskLevel::Baixo),
+                })
+            })
+            .collect();
+
+        results.insert(
+            key.to_string(),
+            AiClassification {
+                risk,
+                reason: reason.to_string(),
+                subfolders,
+            },
+        );
+    }
+
+    results
+}
+
 fn find_json_objects(input: &str) -> Vec<&str> {
+    find_json_containers(input, '{', '}')
+}
+
+fn find_json_arrays(input: &str) -> Vec<&str> {
+    find_json_containers(input, '[', ']')
+}
+
+fn find_json_containers(input: &str, open: char, close: char) -> Vec<&str> {
     let mut results = Vec::new();
     let mut depth = 0_usize;
     let mut start: Option<usize> = None;
@@ -936,27 +1364,22 @@ fn find_json_objects(input: &str) -> Vec<&str> {
             continue;
         }
 
-        match ch {
-            '"' => {
-                if depth > 0 {
-                    in_string = true;
+        if ch == '"' {
+            if depth > 0 {
+                in_string = true;
+            }
+        } else if ch == open {
+            if depth == 0 {
+                start = Some(idx);
+            }
+            depth += 1;
+        } else if ch == close && depth > 0 {
+            depth -= 1;
+            if depth == 0 {
+                if let Some(begin) = start.take() {
+                    results.push(&input[begin..=idx]);
                 }
             }
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' if depth > 0 => {
-                depth -= 1;
-                if depth == 0 {
-                    if let Some(begin) = start.take() {
-                        results.push(&input[begin..=idx]);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -1130,9 +1553,13 @@ mod tests {
 
     #[test]
     fn legacy_config_deserializes_with_defaults_and_normalizes_ignored_paths() {
+        assert_eq!(AppLanguage::default(), AppLanguage::En);
+        let default_cfg = AiConfig::default();
+        assert_eq!(default_cfg.language, AppLanguage::En);
+        assert!(!default_cfg.dev_tools_enabled);
+
         let legacy_json = r#"{
             "provider": "ollama",
-            "language": "pt-br",
             "minMb": 25,
             "ollamaEndpoint": "http://127.0.0.1:11434",
             "ollamaModel": "auto",
@@ -1142,10 +1569,12 @@ mod tests {
             "timeoutMs": 20000
         }"#;
         let parsed: AiConfig = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(parsed.language, AppLanguage::En);
         assert!(parsed.ignored_paths.is_empty());
         assert!(parsed.low_disk_alert_enabled);
         assert!(parsed.dev_project_roots.is_empty());
         assert!(!parsed.dev_roots_initialized);
+        assert!(!parsed.dev_tools_enabled);
 
         let normalized = normalize_ignored_paths(&[
             "  /Users/tester/Library/Caches/Steam/  ".to_string(),
@@ -1161,5 +1590,204 @@ mod tests {
                 "/Users/tester/.ollama/models".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn parses_batch_classification_json_with_think_fences_partial_results_and_risk_fallback() {
+        let with_think_and_fence = r#"<think>Inspecting {"results": []} scratchpad before answering.</think>
+```json
+{
+  "results": [
+    {
+      "key": "folder-a",
+      "risk": "baixo",
+      "reason": "Temporary shader cache that regenerates on launch.",
+      "subfolders": [
+        {"name": "shadercache", "risk": "baixo", "reason": "Compiled GPU shaders.", "safe_to_clean": true},
+        {"name": "saves", "risk": "alto", "reason": "User save data.", "safe_to_clean": true}
+      ]
+    },
+    {
+      "key": "folder-b",
+      "risk": "unrecognized-level",
+      "reason": "Mixed plugin artifacts with unclear ownership.",
+      "subfolders": [
+        {"name": "tmp", "risk": "bogus", "reason": "Unknown temp files.", "safe_to_clean": true}
+      ]
+    },
+    {
+      "key": "",
+      "risk": "baixo",
+      "reason": "Missing key should be skipped."
+    },
+    {
+      "key": "folder-empty-reason",
+      "risk": "alto",
+      "reason": "   "
+    },
+    "malformed-entry"
+  ]
+}
+```"#;
+
+        let parsed = parse_batch_classification_json(with_think_and_fence);
+        assert_eq!(parsed.len(), 2);
+
+        let folder_a = parsed.get("folder-a").expect("folder-a present");
+        assert_eq!(folder_a.risk, RiskLevel::Baixo);
+        assert_eq!(folder_a.subfolders.len(), 2);
+        assert!(folder_a.subfolders[0].safe_to_clean);
+        assert!(!folder_a.subfolders[1].safe_to_clean);
+
+        let folder_b = parsed.get("folder-b").expect("folder-b present");
+        assert_eq!(folder_b.risk, RiskLevel::Medio);
+        assert_eq!(folder_b.subfolders.len(), 1);
+        assert_eq!(folder_b.subfolders[0].risk, RiskLevel::Medio);
+        assert!(!folder_b.subfolders[0].safe_to_clean);
+
+        let bare_fenced = "```\n{\"results\":[{\"key\":\"k1\",\"risk\":\"high\",\"reason\":\"Contains user databases.\"}]}\n```";
+        let parsed_fenced = parse_batch_classification_json(bare_fenced);
+        assert_eq!(parsed_fenced.len(), 1);
+        assert_eq!(parsed_fenced["k1"].risk, RiskLevel::Alto);
+
+        assert!(parse_batch_classification_json("not json at all").is_empty());
+        assert!(
+            parse_batch_classification_json(r#"{"results": [{"key": "only-bad"}]}"#).is_empty()
+        );
+    }
+
+    #[test]
+    fn batch_prompt_caps_evidence_and_disabled_batch_skips_network() {
+        let subfolders = [
+            AiSubfolderEvidence {
+                name: "sub1",
+                size_bytes: 50_000_000,
+                file_count: 10,
+                days_since_modified: 2,
+                known_risk: Some(RiskLevel::Baixo),
+            },
+            AiSubfolderEvidence {
+                name: "sub2",
+                size_bytes: 40_000_000,
+                file_count: 9,
+                days_since_modified: 3,
+                known_risk: Some(RiskLevel::Medio),
+            },
+            AiSubfolderEvidence {
+                name: "sub3",
+                size_bytes: 30_000_000,
+                file_count: 8,
+                days_since_modified: 4,
+                known_risk: Some(RiskLevel::Alto),
+            },
+            AiSubfolderEvidence {
+                name: "sub4",
+                size_bytes: 20_000_000,
+                file_count: 7,
+                days_since_modified: 5,
+                known_risk: None,
+            },
+            AiSubfolderEvidence {
+                name: "sub5_omitted",
+                size_bytes: 10_000_000,
+                file_count: 6,
+                days_since_modified: 6,
+                known_risk: None,
+            },
+        ];
+        let extensions = [
+            AiExtensionEvidence {
+                ext: ".cache",
+                size_bytes: 50_000_000,
+                file_count: 50,
+            },
+            AiExtensionEvidence {
+                ext: ".log",
+                size_bytes: 40_000_000,
+                file_count: 40,
+            },
+            AiExtensionEvidence {
+                ext: ".tmp",
+                size_bytes: 30_000_000,
+                file_count: 30,
+            },
+            AiExtensionEvidence {
+                ext: ".bin",
+                size_bytes: 20_000_000,
+                file_count: 20,
+            },
+            AiExtensionEvidence {
+                ext: ".omitted",
+                size_bytes: 10_000_000,
+                file_count: 10,
+            },
+        ];
+        let items = [BatchAiItem {
+            key: "item-1",
+            input: AiMetadataInput {
+                name: "SampleApp",
+                relative_path: "~/Library/Caches/SampleApp",
+                category: "User Cache",
+                size_bytes: 150_000_000,
+                file_count: 150,
+                days_since_modified: 12,
+                language: AppLanguage::En,
+                subfolders: &subfolders,
+                extensions: &extensions,
+            },
+        }];
+
+        let prompt = build_batch_metadata_prompt(&items, AppLanguage::En);
+        assert!(prompt.contains("key=item-1"));
+        assert!(prompt.contains("sub4"));
+        assert!(!prompt.contains("sub5_omitted"));
+        assert!(prompt.contains(".bin"));
+        assert!(!prompt.contains(".omitted"));
+
+        let client = AiClient::new().expect("client builds");
+        let disabled_cfg = AiConfig {
+            provider: AiProvider::Disabled,
+            ..AiConfig::default()
+        };
+        let disabled_res = tauri::async_runtime::block_on(client.classify_metadata_batch(
+            &disabled_cfg,
+            None,
+            &items,
+        ));
+        assert!(disabled_res.is_empty());
+
+        let empty_res = tauri::async_runtime::block_on(client.classify_metadata_batch(
+            &AiConfig::default(),
+            Some("qwen3:8b"),
+            &[],
+        ));
+        assert!(empty_res.is_empty());
+    }
+
+    #[test]
+    fn parses_bare_top_level_json_array_and_scales_batch_num_predict() {
+        let bare_array = r#"[
+            {"key": "0", "risk": "baixo", "reason": "Regenerable shader cache."},
+            {"key": "1", "risk": "médio", "reason": "Mixed build artifacts."}
+        ]"#;
+        let parsed = parse_batch_classification_json(bare_array);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed["0"].risk, RiskLevel::Baixo);
+        assert_eq!(parsed["1"].risk, RiskLevel::Medio);
+
+        let wrapped_array = "<think>drafting</think> Here is the result:\n```json\n[{\"key\":\"2\",\"risk\":\"alto\",\"reason\":\"Local user database.\"}]\n```";
+        let parsed_wrapped = parse_batch_classification_json(wrapped_array);
+        assert_eq!(parsed_wrapped.len(), 1);
+        assert_eq!(parsed_wrapped["2"].risk, RiskLevel::Alto);
+
+        let single_accented =
+            parse_classification_json(r#"{"risk":"médio","reason":"Cache parcial."}"#)
+                .expect("accented médio parses in single classification");
+        assert_eq!(single_accented.risk, RiskLevel::Medio);
+
+        assert_eq!(ollama_batch_num_predict(1), 512);
+        assert_eq!(ollama_batch_num_predict(2), 640);
+        assert_eq!(ollama_batch_num_predict(8), 2_560);
+        assert_eq!(ollama_batch_num_predict(16), 2_560);
     }
 }

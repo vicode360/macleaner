@@ -671,6 +671,7 @@ fn discover_artifacts_in_root(
 
     let walker = WalkDir::new(root)
         .max_depth(MAX_SCAN_DEPTH)
+        .parallelism(jwalk::Parallelism::Serial)
         .follow_links(false)
         .skip_hidden(false)
         .process_read_dir(move |_depth, dir_path, _state, children| {
@@ -725,7 +726,7 @@ fn discover_artifacts_in_root(
             if !matched_here.is_empty() {
                 discovered_in_walk
                     .lock()
-                    .expect("discovered lock poisoned")
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .extend(matched_here);
             }
         });
@@ -733,8 +734,18 @@ fn discover_artifacts_in_root(
     for _ in walker {}
 
     Arc::try_unwrap(discovered).map_or_else(
-        |arc| std::mem::take(&mut *arc.lock().expect("discovered lock poisoned")),
-        |mutex| mutex.into_inner().expect("discovered lock poisoned"),
+        |arc| {
+            std::mem::take(
+                &mut *arc
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            )
+        },
+        |mutex| {
+            mutex
+                .into_inner()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        },
     )
 }
 

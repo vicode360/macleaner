@@ -59,12 +59,12 @@ pub struct DockerPruneResult {
 
 fn format_cli_error(err: &CliError) -> String {
     match err {
-        CliError::NotFound(bin) => format!("Ferramenta não encontrada: {bin}"),
+        CliError::NotFound(bin) => format!("Tool not found: {bin}"),
         CliError::TimedOut { program, seconds } => {
-            format!("{program} excedeu o tempo limite de {seconds}s.")
+            format!("{program} timed out after {seconds}s.")
         }
         CliError::SpawnFailed { program, source } => {
-            format!("Falha ao executar {program}: {source}")
+            format!("Failed to run {program}: {source}")
         }
     }
 }
@@ -415,7 +415,7 @@ pub fn inspect_containers() -> DockerReport {
 /// Returns an error if `docker` is missing, the daemon is unreachable, or the prune fails.
 pub fn prune_docker(scope: DockerPruneScope) -> Result<DockerPruneResult, String> {
     let docker_path = resolve_binary("docker")
-        .ok_or_else(|| "Docker CLI não encontrado no sistema.".to_string())?;
+        .ok_or_else(|| "Docker CLI not found on this system.".to_string())?;
 
     let args: &[&str] = match scope {
         DockerPruneScope::BuildCache => &["builder", "prune", "-f"],
@@ -429,7 +429,7 @@ pub fn prune_docker(scope: DockerPruneScope) -> Result<DockerPruneResult, String
     if !output.success {
         let msg = output.stderr.trim();
         return Err(if msg.is_empty() {
-            "Falha ao executar prune no Docker.".to_string()
+            "Failed to run Docker prune.".to_string()
         } else {
             msg.to_string()
         });
@@ -442,7 +442,7 @@ pub fn prune_docker(scope: DockerPruneScope) -> Result<DockerPruneResult, String
         .rev()
         .map(str::trim)
         .find(|line| !line.is_empty())
-        .unwrap_or("Prune concluído.")
+        .unwrap_or("Prune completed.")
         .to_string();
 
     Ok(DockerPruneResult {

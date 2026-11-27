@@ -15,7 +15,7 @@ use crate::rules::{
 };
 use crate::scanner::{days_since, dir_disk_size, effective_file_size, TrashFailure};
 
-const SIMCTL_LIST_TIMEOUT: Duration = Duration::from_secs(15);
+const SIMCTL_LIST_TIMEOUT: Duration = Duration::from_secs(8);
 const SIMCTL_DELETE_UNAVAILABLE_TIMEOUT: Duration = Duration::from_secs(60);
 const SIMCTL_DELETE_RUNTIME_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -109,12 +109,12 @@ fn find_xcrun() -> Option<PathBuf> {
 
 fn format_cli_error(err: &CliError) -> String {
     match err {
-        CliError::NotFound(bin) => format!("Ferramenta não encontrada: {bin}"),
+        CliError::NotFound(bin) => format!("Tool not found: {bin}"),
         CliError::TimedOut { program, seconds } => {
-            format!("{program} excedeu o tempo limite de {seconds}s.")
+            format!("{program} timed out after {seconds}s.")
         }
         CliError::SpawnFailed { program, source } => {
-            format!("Falha ao executar {program}: {source}")
+            format!("Failed to run {program}: {source}")
         }
     }
 }
@@ -484,37 +484,68 @@ pub fn inspect_xcode() -> XcodeReport {
         || Path::new("/Applications/Xcode.app").exists()
         || Path::new("/Library/Developer/CommandLineTools").exists();
 
-    let mut simctl_available = false;
-    let mut unavailable_simulators = Vec::new();
-    let mut runtimes = Vec::new();
+    if !should_probe_simctl {
+        return XcodeReport {
+            installed: false,
+            areas: Vec::new(),
+            unavailable_simulators: Vec::new(),
+            unavailable_total_bytes: 0,
+            runtimes: Vec::new(),
+            total_reclaimable_bytes: 0,
+        };
+    }
 
-    if should_probe_simctl {
-        if let Some(ref xcrun_path) = find_xcrun() {
-            if let Ok(output) = run_command_with_timeout(
-                xcrun_path,
-                &["simctl", "list", "devices", "-j"],
-                SIMCTL_LIST_TIMEOUT,
-            ) {
-                if output.success {
-                    simctl_available = true;
-                    unavailable_simulators = parse_unavailable_simulators(&output.stdout);
+    let xcrun_path = find_xcrun();
+    let (areas, (devices_ok, unavailable_simulators), (runtimes_ok, runtimes)) =
+        std::thread::scope(|scope| {
+            let areas_handle = scope.spawn(|| {
+                if has_dev_dirs {
+                    scan_developer_areas(&home_dir)
+                } else {
+                    Vec::new()
                 }
-            }
+            });
 
-            if simctl_available {
-                if let Ok(output) = run_command_with_timeout(
-                    xcrun_path,
+            let devices_handle = scope.spawn(|| {
+                let Some(xcrun) = xcrun_path.as_deref() else {
+                    return (false, Vec::new());
+                };
+                match run_command_with_timeout(
+                    xcrun,
+                    &["simctl", "list", "devices", "-j"],
+                    SIMCTL_LIST_TIMEOUT,
+                ) {
+                    Ok(output) if output.success => {
+                        (true, parse_unavailable_simulators(&output.stdout))
+                    }
+                    _ => (false, Vec::new()),
+                }
+            });
+
+            let runtimes_handle = scope.spawn(|| {
+                let Some(xcrun) = xcrun_path.as_deref() else {
+                    return (false, Vec::new());
+                };
+                match run_command_with_timeout(
+                    xcrun,
                     &["simctl", "runtime", "list", "-j"],
                     SIMCTL_LIST_TIMEOUT,
                 ) {
-                    if output.success {
-                        runtimes = parse_simulator_runtimes(&output.stdout);
+                    Ok(output) if output.success => {
+                        (true, parse_simulator_runtimes(&output.stdout))
                     }
+                    _ => (false, Vec::new()),
                 }
-            }
-        }
-    }
+            });
 
+            (
+                areas_handle.join().unwrap_or_default(),
+                devices_handle.join().unwrap_or_default(),
+                runtimes_handle.join().unwrap_or_default(),
+            )
+        });
+
+    let simctl_available = devices_ok || runtimes_ok;
     let installed = has_dev_dirs || simctl_available;
     if !installed {
         return XcodeReport {
@@ -527,7 +558,6 @@ pub fn inspect_xcode() -> XcodeReport {
         };
     }
 
-    let areas = scan_developer_areas(&home_dir);
     let areas_total = areas
         .iter()
         .map(|item| item.size_bytes)
@@ -564,28 +594,28 @@ pub fn validate_xcode_trash_target(
     engine: &RuleEngine,
 ) -> Result<PathBuf, String> {
     if !candidate.is_absolute() || has_unsafe_raw_path_syntax(candidate) {
-        return Err("Caminho inválido: apenas caminhos absolutos são permitidos.".to_string());
+        return Err("Invalid path: only clean absolute paths are allowed.".to_string());
     }
 
     let normalized = normalize_path(candidate);
     if engine.is_protected_or_ancestor(&normalized) {
-        return Err("Caminho protegido pela política do sistema.".to_string());
+        return Err("Path is protected by system security policy.".to_string());
     }
 
-    let meta = fs::symlink_metadata(&normalized)
-        .map_err(|_| "Item não encontrado no disco.".to_string())?;
+    let meta =
+        fs::symlink_metadata(&normalized).map_err(|_| "Item not found on disk.".to_string())?;
     if meta.file_type().is_symlink() {
-        return Err("Links simbólicos não são removidos por segurança.".to_string());
+        return Err("Symlinks cannot be removed for safety.".to_string());
     }
 
     let canonical =
-        fs::canonicalize(&normalized).map_err(|_| "Item não encontrado no disco.".to_string())?;
+        fs::canonicalize(&normalized).map_err(|_| "Item not found on disk.".to_string())?;
     if engine.is_protected_or_ancestor(&canonical) {
-        return Err("Caminho protegido pela política do sistema.".to_string());
+        return Err("Path is protected by system security policy.".to_string());
     }
 
-    let canonical_home = fs::canonicalize(engine.home_dir())
-        .map_err(|_| "Item não encontrado no disco.".to_string())?;
+    let canonical_home =
+        fs::canonicalize(engine.home_dir()).map_err(|_| "Item not found on disk.".to_string())?;
     let dev_root = canonical_home.join("Library/Developer");
 
     for &(rel_dir, _, _) in CHILD_SCANNED_AREAS {
@@ -604,7 +634,7 @@ pub fn validate_xcode_trash_target(
         }
     }
 
-    Err("Caminho fora do escopo seguro de limpeza do Xcode.".to_string())
+    Err("Path is outside the allowed Xcode cleanup scope.".to_string())
 }
 
 /// Validates and moves selected Xcode paths to the macOS Trash.
@@ -688,9 +718,8 @@ pub fn trash_xcode_paths(
 /// # Errors
 /// Returns an error if `xcrun` is unavailable or `simctl` fails.
 pub fn delete_unavailable_simulators() -> Result<usize, String> {
-    let xcrun = find_xcrun().ok_or_else(|| {
-        "xcrun não encontrado; instale o Xcode ou Command Line Tools.".to_string()
-    })?;
+    let xcrun = find_xcrun()
+        .ok_or_else(|| "xcrun not found; install Xcode or Command Line Tools.".to_string())?;
 
     let list_out = run_command_with_timeout(
         &xcrun,
@@ -702,7 +731,7 @@ pub fn delete_unavailable_simulators() -> Result<usize, String> {
     if !list_out.success {
         let msg = list_out.stderr.trim();
         return Err(if msg.is_empty() {
-            "Falha ao listar simuladores do Xcode.".to_string()
+            "Failed to list Xcode simulators.".to_string()
         } else {
             msg.to_string()
         });
@@ -723,7 +752,7 @@ pub fn delete_unavailable_simulators() -> Result<usize, String> {
     if !delete_out.success {
         let msg = delete_out.stderr.trim();
         return Err(if msg.is_empty() {
-            "Falha ao remover simuladores indisponíveis.".to_string()
+            "Failed to delete unavailable simulators.".to_string()
         } else {
             msg.to_string()
         });
@@ -748,12 +777,11 @@ pub fn delete_unavailable_simulators() -> Result<usize, String> {
 pub fn delete_simulator_runtime(identifier: &str) -> Result<(), String> {
     let trimmed = identifier.trim();
     if !is_valid_uuid(trimmed) {
-        return Err("Identificador UUID do runtime inválido.".to_string());
+        return Err("Invalid simulator runtime UUID identifier.".to_string());
     }
 
-    let xcrun = find_xcrun().ok_or_else(|| {
-        "xcrun não encontrado; instale o Xcode ou Command Line Tools.".to_string()
-    })?;
+    let xcrun = find_xcrun()
+        .ok_or_else(|| "xcrun not found; install Xcode or Command Line Tools.".to_string())?;
 
     let output = run_command_with_timeout(
         &xcrun,
@@ -765,7 +793,7 @@ pub fn delete_simulator_runtime(identifier: &str) -> Result<(), String> {
     if !output.success {
         let msg = output.stderr.trim();
         return Err(if msg.is_empty() {
-            "Falha ao remover runtime do simulador.".to_string()
+            "Failed to delete simulator runtime.".to_string()
         } else {
             msg.to_string()
         });

@@ -4,6 +4,7 @@ mod commands;
 mod containers;
 mod dev_commands;
 mod dev_projects;
+mod orphans;
 mod rules;
 mod scanner;
 mod snapshots;
@@ -128,7 +129,10 @@ pub(crate) fn sync_tray_disk_status(app: &tauri::AppHandle) {
         return;
     };
     let (language, alert_enabled) = {
-        let cfg = state.ai_config.lock().expect("ai_config lock poisoned");
+        let cfg = state
+            .ai_config
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         (cfg.language, cfg.low_disk_alert_enabled)
     };
 
@@ -298,6 +302,8 @@ pub fn run() {
             commands::list_apfs_snapshots,
             commands::delete_apfs_snapshots,
             commands::scan_system,
+            commands::refine_unknown_items_with_ai,
+            commands::localize_scan_items,
             commands::trash_items,
             commands::check_ai_status,
             commands::list_ollama_models,

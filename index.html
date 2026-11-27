@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="pt-BR">
+<html lang="en">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -19,20 +19,20 @@
             id="update-header-btn"
             type="button"
             class="update-pill"
-            aria-label="Verificar atualizações"
-            title="Verificar atualizações"
+            aria-label="Check for updates"
+            title="Check for updates"
           ></button>
           <button
             id="rescan-icon-btn"
             type="button"
             class="icon-btn"
-            aria-label="Escanear disco novamente"
-            title="Escanear disco"
+            aria-label="Rescan disk"
+            title="Rescan disk"
           ></button>
         </div>
       </header>
 
-      <nav id="tab-list" class="segmented-control" role="tablist" aria-label="Navegação principal">
+      <nav id="tab-list" class="segmented-control" role="tablist" aria-label="Main navigation">
         <button
           id="tab-resumo"
           type="button"
@@ -50,15 +50,6 @@
           aria-selected="false"
           aria-controls="panel-itens"
           data-tab="itens"
-        ></button>
-        <button
-          id="tab-dev"
-          type="button"
-          class="segment-btn"
-          role="tab"
-          aria-selected="false"
-          aria-controls="panel-dev"
-          data-tab="dev"
         ></button>
         <button
           id="tab-ajustes"
@@ -87,14 +78,6 @@
       ></section>
 
       <section
-        id="panel-dev"
-        class="tab-panel"
-        role="tabpanel"
-        aria-labelledby="tab-dev"
-        hidden
-      ></section>
-
-      <section
         id="panel-ajustes"
         class="tab-panel"
         role="tabpanel"
@@ -108,9 +91,9 @@
           <p id="confirm-message" class="confirm-message"></p>
         </div>
         <div class="confirm-actions">
-          <button id="confirm-cancel-btn" type="button" class="btn btn-ghost btn-xs">Cancelar</button>
+          <button id="confirm-cancel-btn" type="button" class="btn btn-ghost btn-xs">Cancel</button>
           <button id="confirm-accept-btn" type="button" class="btn btn-danger btn-xs">
-            Mover para Lixeira
+            Move to Trash
           </button>
         </div>
       </div>

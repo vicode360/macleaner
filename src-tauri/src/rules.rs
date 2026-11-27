@@ -6,6 +6,7 @@ use std::path::{Component, Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::ai::AppLanguage;
 const KNOWN_RULES_TOML: &str = include_str!("../rules/known.toml");
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -13,7 +14,7 @@ const KNOWN_RULES_TOML: &str = include_str!("../rules/known.toml");
 pub enum RiskLevel {
     #[serde(alias = "safe", alias = "low")]
     Baixo,
-    #[serde(alias = "moderate", alias = "medium")]
+    #[serde(alias = "moderate", alias = "medium", alias = "médio")]
     Medio,
     #[serde(alias = "caution", alias = "high")]
     Alto,
@@ -51,6 +52,10 @@ struct RawRuleEntry {
     risk: RiskLevel,
     reason: String,
     #[serde(default)]
+    reason_pt_br: String,
+    #[serde(default)]
+    reason_es: String,
+    #[serde(default)]
     selected_by_default: bool,
 }
 
@@ -62,7 +67,33 @@ pub struct KnownRule {
     patterns: Vec<Vec<String>>,
     pub risk: RiskLevel,
     pub reason: String,
+    pub reason_pt_br: String,
+    pub reason_es: String,
     pub selected_by_default: bool,
+}
+
+impl KnownRule {
+    /// Returns the rule explanation localized for `language`, falling back to English.
+    #[must_use]
+    pub fn localized_reason(&self, language: AppLanguage) -> &str {
+        match language {
+            AppLanguage::En => &self.reason,
+            AppLanguage::PtBr => {
+                if self.reason_pt_br.is_empty() {
+                    &self.reason
+                } else {
+                    &self.reason_pt_br
+                }
+            }
+            AppLanguage::Es => {
+                if self.reason_es.is_empty() {
+                    &self.reason
+                } else {
+                    &self.reason_es
+                }
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -137,6 +168,8 @@ impl RuleEngine {
                     .collect(),
                 risk: entry.risk,
                 reason: entry.reason,
+                reason_pt_br: entry.reason_pt_br,
+                reason_es: entry.reason_es,
                 selected_by_default: entry.selected_by_default,
             })
             .collect();
@@ -253,9 +286,32 @@ impl RuleEngine {
     }
 }
 
-/// Classifies a relative subfolder path inside a scanned container deterministically.
+#[must_use]
+const fn pick_localized(
+    language: AppLanguage,
+    en: &'static str,
+    pt_br: &'static str,
+    es: &'static str,
+) -> &'static str {
+    match language {
+        AppLanguage::En => en,
+        AppLanguage::PtBr => pt_br,
+        AppLanguage::Es => es,
+    }
+}
+
+/// Classifies a relative subfolder path inside a scanned container deterministically in English.
 #[must_use]
 pub fn classify_subpath(sub_rel_name: &str) -> Option<(RiskLevel, &'static str, bool)> {
+    classify_subpath_localized(sub_rel_name, AppLanguage::En)
+}
+
+/// Classifies a relative subfolder path inside a scanned container with localized explanations.
+#[must_use]
+pub fn classify_subpath_localized(
+    sub_rel_name: &str,
+    language: AppLanguage,
+) -> Option<(RiskLevel, &'static str, bool)> {
     let parts: Vec<String> = sub_rel_name
         .split(['/', '\\'])
         .filter(|segment| !segment.is_empty())
@@ -272,7 +328,12 @@ pub fn classify_subpath(sub_rel_name: &str) -> Option<(RiskLevel, &'static str, 
     {
         return Some((
             RiskLevel::Alto,
-            "Jogos instalados da Steam; remover exige baixar tudo novamente.",
+            pick_localized(
+                language,
+                "Installed Steam games; removing them requires re-downloading everything.",
+                "Jogos instalados da Steam; remover exige baixar tudo novamente.",
+                "Juegos instalados de Steam; eliminarlos requiere volver a descargar todo.",
+            ),
             false,
         ));
     }
@@ -282,42 +343,72 @@ pub fn classify_subpath(sub_rel_name: &str) -> Option<(RiskLevel, &'static str, 
             "workshop" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Mods e conteúdo do Workshop; revise antes de remover.",
+                    pick_localized(
+                        language,
+                        "Workshop mods and content; review before removing.",
+                        "Mods e conteúdo do Workshop; revise antes de remover.",
+                        "Mods y contenido de Workshop; revisa antes de eliminar.",
+                    ),
                     false,
                 ));
             }
             "userdata" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Saves locais, perfis e configurações do usuário.",
+                    pick_localized(
+                        language,
+                        "Local saves, profiles, and user settings.",
+                        "Saves locais, perfis e configurações do usuário.",
+                        "Partidas guardadas, perfiles y ajustes locales del usuario.",
+                    ),
                     false,
                 ));
             }
             "saves" | "savegames" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Arquivos de salvamento de jogos ou aplicativos.",
+                    pick_localized(
+                        language,
+                        "Game or application save files.",
+                        "Arquivos de salvamento de jogos ou aplicativos.",
+                        "Archivos de guardado de juegos o aplicaciones.",
+                    ),
                     false,
                 ));
             }
             "profiles" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Perfis locais com preferências e sessões do usuário.",
+                    pick_localized(
+                        language,
+                        "Local profiles storing user preferences and sessions.",
+                        "Perfis locais com preferências e sessões do usuário.",
+                        "Perfiles locales con preferencias y sesiones del usuario.",
+                    ),
                     false,
                 ));
             }
             "databases" | "indexeddb" | "local storage" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Banco de dados local de estado do aplicativo.",
+                    pick_localized(
+                        language,
+                        "Local application state database.",
+                        "Banco de dados local de estado do aplicativo.",
+                        "Base de datos local de estado de la aplicación.",
+                    ),
                     false,
                 ));
             }
             "backups" | "projects" | "repositories" => {
                 return Some((
                     RiskLevel::Alto,
-                    "Projetos ou cópias de segurança locais do usuário.",
+                    pick_localized(
+                        language,
+                        "Local user projects or backups.",
+                        "Projetos ou cópias de segurança locais do usuário.",
+                        "Proyectos o copias de seguridad locales del usuario.",
+                    ),
                     false,
                 ));
             }
@@ -330,70 +421,123 @@ pub fn classify_subpath(sub_rel_name: &str) -> Option<(RiskLevel, &'static str, 
             "shadercache" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache de shaders compilados; recriado ao abrir o jogo ou app.",
+                    pick_localized(
+                        language,
+                        "Compiled shader cache; recreated when launching the game or app.",
+                        "Cache de shaders compilados; recriado ao abrir o jogo ou app.",
+                        "Caché de shaders compilados; se recrea al abrir el juego o la app.",
+                    ),
                     true,
                 ));
             }
             "gpucache" | "dawncache" | "grshadercache" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache gráfico de GPU recriado automaticamente pelo app.",
+                    pick_localized(
+                        language,
+                        "GPU graphics cache automatically recreated by the app.",
+                        "Cache gráfico de GPU recriado automaticamente pelo app.",
+                        "Caché gráfica de GPU recreada automáticamente por la app.",
+                    ),
                     true,
                 ));
             }
             "code cache" | "scriptcache" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache de scripts compilados; seguro para remover.",
+                    pick_localized(
+                        language,
+                        "Compiled script cache; safe to remove.",
+                        "Cache de scripts compilados; seguro para remover.",
+                        "Caché de scripts compilados; segura para eliminar.",
+                    ),
                     true,
                 ));
             }
             "httpcache" | "webcache" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache de requisições HTTP e mídia temporária.",
+                    pick_localized(
+                        language,
+                        "HTTP request cache and temporary media.",
+                        "Cache de requisições HTTP e mídia temporária.",
+                        "Caché de solicitudes HTTP y archivos multimedia temporales.",
+                    ),
                     true,
                 ));
             }
             "appcache" | "cache" | "caches" | "cache_data" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache temporário recriado pelo aplicativo quando necessário.",
+                    pick_localized(
+                        language,
+                        "Temporary cache recreated by the application when needed.",
+                        "Cache temporário recriado pelo aplicativo quando necessário.",
+                        "Caché temporal recreada por la aplicación cuando sea necesario.",
+                    ),
                     true,
                 ));
             }
             "logs" | "log" | "crashpad" | "crashes" | "crashreports" | "diagnosticreports" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Registros antigos de diagnóstico e relatórios de falha.",
+                    pick_localized(
+                        language,
+                        "Old diagnostic logs and crash reports.",
+                        "Registros antigos de diagnóstico e relatórios de falha.",
+                        "Registros antiguos de diagnóstico e informes de fallos.",
+                    ),
                     true,
                 ));
             }
             "tmp" | "temp" | "downloading" | "updates" | "installers" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Arquivos temporários de download ou atualização.",
+                    pick_localized(
+                        language,
+                        "Temporary download or update files.",
+                        "Arquivos temporários de download ou atualização.",
+                        "Archivos temporales de descarga o actualización.",
+                    ),
                     true,
                 ));
             }
             "cacheddata" | "cachedextensionvsixs" | "crashreporter" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Cache temporário ou relatórios de falha recriados pelo app.",
+                    pick_localized(
+                        language,
+                        "Temporary cache or crash reports recreated by the app.",
+                        "Cache temporário ou relatórios de falha recriados pelo app.",
+                        "Caché temporal o informes de fallos recreados por la app.",
+                    ),
                     true,
                 ));
             }
             "node_modules" | "target" | ".venv" | "deriveddata" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Dependências ou artefatos de build regeneráveis pelo projeto.",
+                    pick_localized(
+                        language,
+                        "Project dependencies or regenerable build artifacts.",
+                        "Dependências ou artefatos de build regeneráveis pelo projeto.",
+                        "Dependencias o artefactos de compilación regenerables del proyecto.",
+                    ),
                     true,
                 ));
             }
-            "ios devicesupport" | "watchos devicesupport" | "tvos devicesupport" => {
+            "ios devicesupport"
+            | "watchos devicesupport"
+            | "tvos devicesupport"
+            | "visionos devicesupport" => {
                 return Some((
                     RiskLevel::Baixo,
-                    "Símbolos de depuração antigos do Xcode; recriados ao reconectar o aparelho.",
+                    pick_localized(
+                        language,
+                        "Old Xcode debug symbols; recreated when reconnecting the device.",
+                        "Símbolos de depuração antigos do Xcode; recriados ao reconectar o aparelho.",
+                        "Símbolos de depuración antiguos de Xcode; se recrean al reconectar el dispositivo.",
+                    ),
                     true,
                 ));
             }
@@ -799,7 +943,56 @@ mod tests {
         assert!(verified_dir_under_home(&canonical_home, Path::new("a/b/c")).is_some());
         assert!(verified_dir_under_home(&canonical_home, Path::new("a/sym_mid/c")).is_none());
         assert!(verified_dir_under_home(&canonical_home, Path::new("a/sym_leaf")).is_none());
-
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn known_rules_and_subpaths_have_full_i18n_parity() {
+        let engine = test_engine();
+        assert!(!engine.rules.is_empty());
+        for rule in &engine.rules {
+            let en = rule.localized_reason(AppLanguage::En);
+            let pt = rule.localized_reason(AppLanguage::PtBr);
+            let es = rule.localized_reason(AppLanguage::Es);
+            assert!(!en.is_empty(), "missing EN reason for {}", rule.id);
+            assert!(!pt.is_empty(), "missing PT-BR reason for {}", rule.id);
+            assert!(!es.is_empty(), "missing ES reason for {}", rule.id);
+            assert_ne!(en, pt, "EN and PT-BR identical for {}", rule.id);
+            assert_ne!(en, es, "EN and ES identical for {}", rule.id);
+        }
+
+        for sub in [
+            "steamapps/common",
+            "workshop",
+            "userdata",
+            "saves",
+            "profiles",
+            "databases",
+            "backups",
+            "shadercache",
+            "gpucache",
+            "code cache",
+            "httpcache",
+            "cache",
+            "logs",
+            "tmp",
+            "cacheddata",
+            "node_modules",
+            "ios devicesupport",
+        ] {
+            let (_, en, _) = classify_subpath_localized(sub, AppLanguage::En).expect("en match");
+            let (_, pt, _) =
+                classify_subpath_localized(sub, AppLanguage::PtBr).expect("pt-br match");
+            let (_, es, _) = classify_subpath_localized(sub, AppLanguage::Es).expect("es match");
+            assert_ne!(en, pt, "subpath {sub} EN == PT-BR");
+            assert_ne!(en, es, "subpath {sub} EN == ES");
+        }
+    }
+
+    #[test]
+    fn risk_level_deserializes_accented_medio_alias() {
+        let parsed: RiskLevel =
+            serde_json::from_str("\"médio\"").expect("accented médio deserializes");
+        assert_eq!(parsed, RiskLevel::Medio);
     }
 }

@@ -153,6 +153,56 @@ fn is_user_cancelled_osascript(stderr: &str) -> bool {
     lower.contains("user canceled") || lower.contains("(-128)")
 }
 
+#[cfg(any(target_os = "macos", test))]
+fn snapshot_failure_reason(elevated_msg: &str, initial_err: &str, list_err: &str) -> String {
+    if !elevated_msg.is_empty() {
+        elevated_msg.to_string()
+    } else if !initial_err.is_empty() {
+        initial_err.to_string()
+    } else if !list_err.is_empty() {
+        list_err.to_string()
+    } else {
+        "Failed to delete APFS snapshot.".to_string()
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn reconcile_elevated_snapshot_results(
+    needs_elevation: Vec<(String, String)>,
+    elevated_success: bool,
+    elevated_msg: &str,
+    remaining_result: Result<HashSet<String>, String>,
+    deleted_tokens: &mut Vec<String>,
+    failed: &mut Vec<SnapshotDeleteFailure>,
+) {
+    match remaining_result {
+        Ok(remaining_tokens) => {
+            for (token, initial_err) in needs_elevation {
+                if !remaining_tokens.contains(&token) {
+                    deleted_tokens.push(token);
+                } else {
+                    failed.push(SnapshotDeleteFailure {
+                        date_token: token,
+                        reason: snapshot_failure_reason(elevated_msg, &initial_err, ""),
+                    });
+                }
+            }
+        }
+        Err(list_err) => {
+            for (token, initial_err) in needs_elevation {
+                if elevated_success {
+                    deleted_tokens.push(token);
+                } else {
+                    failed.push(SnapshotDeleteFailure {
+                        date_token: token,
+                        reason: snapshot_failure_reason(elevated_msg, &initial_err, &list_err),
+                    });
+                }
+            }
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn combined_output_message(stdout: &[u8], stderr: &[u8]) -> String {
     let err = String::from_utf8_lossy(stderr).trim().to_string();
@@ -210,7 +260,7 @@ pub(crate) fn delete_local_snapshots(
         if !is_valid_date_token(token) {
             failed.push(SnapshotDeleteFailure {
                 date_token: raw.clone(),
-                reason: "Identificador de snapshot inválido.".to_string(),
+                reason: "Invalid snapshot identifier.".to_string(),
             });
             continue;
         }
@@ -283,27 +333,17 @@ pub(crate) fn delete_local_snapshots(
         });
     }
 
-    let remaining_tokens: HashSet<String> = list_local_snapshots()
-        .map(|res| res.snapshots.into_iter().map(|s| s.date_token).collect())
-        .unwrap_or_default();
+    let remaining_result: Result<HashSet<String>, String> =
+        list_local_snapshots().map(|res| res.snapshots.into_iter().map(|s| s.date_token).collect());
 
-    for (token, initial_err) in needs_elevation {
-        if !remaining_tokens.contains(&token) {
-            deleted_tokens.push(token);
-        } else {
-            let reason = if !elevated_msg.is_empty() {
-                elevated_msg.clone()
-            } else if !initial_err.is_empty() {
-                initial_err
-            } else {
-                "Não foi possível remover o snapshot APFS.".to_string()
-            };
-            failed.push(SnapshotDeleteFailure {
-                date_token: token,
-                reason,
-            });
-        }
-    }
+    reconcile_elevated_snapshot_results(
+        needs_elevation,
+        elevated.status.success(),
+        &elevated_msg,
+        remaining_result,
+        &mut deleted_tokens,
+        &mut failed,
+    );
 
     Ok(SnapshotDeleteResult {
         deleted_tokens,
@@ -394,5 +434,71 @@ com.apple.TimeMachine.invalid-token.local
         assert!(!is_user_cancelled_osascript(
             "Failed to delete local snapshot"
         ));
+    }
+
+    #[test]
+    fn failed_elevation_with_list_error_marks_tokens_as_failed_not_deleted() {
+        let needs_elevation = vec![
+            (
+                "2026-11-24-183012".to_string(),
+                "permission denied".to_string(),
+            ),
+            (
+                "2026-11-23-120000".to_string(),
+                "permission denied".to_string(),
+            ),
+        ];
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+
+        reconcile_elevated_snapshot_results(
+            needs_elevation,
+            false,
+            "osascript execution failed",
+            Err("tmutil unavailable".to_string()),
+            &mut deleted,
+            &mut failed,
+        );
+
+        assert!(deleted.is_empty());
+        assert_eq!(failed.len(), 2);
+        assert_eq!(failed[0].date_token, "2026-11-24-183012");
+        assert_eq!(failed[0].reason, "osascript execution failed");
+        assert_eq!(failed[1].date_token, "2026-11-23-120000");
+    }
+
+    #[test]
+    fn reconcile_elevated_handles_partial_remaining_and_successful_blind_elevation() {
+        let mut deleted = Vec::new();
+        let mut failed = Vec::new();
+        let remaining = HashSet::from(["2026-11-23-120000".to_string()]);
+
+        reconcile_elevated_snapshot_results(
+            vec![
+                ("2026-11-24-183012".to_string(), "perm".to_string()),
+                ("2026-11-23-120000".to_string(), "perm".to_string()),
+            ],
+            false,
+            "partial error",
+            Ok(remaining),
+            &mut deleted,
+            &mut failed,
+        );
+        assert_eq!(deleted, vec!["2026-11-24-183012"]);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0].date_token, "2026-11-23-120000");
+
+        let mut deleted_ok = Vec::new();
+        let mut failed_ok = Vec::new();
+        reconcile_elevated_snapshot_results(
+            vec![("2026-11-24-183012".to_string(), "perm".to_string())],
+            true,
+            "",
+            Err("tmutil busy".to_string()),
+            &mut deleted_ok,
+            &mut failed_ok,
+        );
+        assert_eq!(deleted_ok, vec!["2026-11-24-183012"]);
+        assert!(failed_ok.is_empty());
     }
 }

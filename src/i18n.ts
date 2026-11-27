@@ -1,4 +1,4 @@
-import type { AppLanguage, RiskLevel } from "./types";
+import type { AppLanguage, RiskLevel, StorageCategoryKey } from "./types";
 
 export interface CopyBundle {
   htmlLang: string;
@@ -42,18 +42,37 @@ export interface CopyBundle {
     scanning: string;
     startingScan: string;
     scanningPath: (path: string) => string;
+    aiRefining: (count: number) => string;
     cleanSafeCount: (count: number) => string;
     safeLabel: (size: string) => string;
     largestCulprits: string;
     viewAll: string;
   };
+  storage: {
+    title: string;
+    clickToFilter: string;
+    categories: Record<StorageCategoryKey, string>;
+    hardlinksDedup: (count: string, saved: string) => string;
+  };
   items: {
     emptyTitle: string;
     emptyDesc: string;
+    searchPlaceholder: string;
+    searchAria: string;
+    clearSearchAria: string;
+    sortAria: string;
+    sortLargest: string;
+    sortOldest: string;
+    sortSafest: string;
     filterAll: string;
+    filterOrphan: string;
+    orphanBadge: string;
+    aiChip: string;
+    clearCategoryFilterAria: string;
     cleanSafe: string;
     filterEmptyTitle: string;
     filterEmptyDesc: string;
+    resetFilters: string;
     filesCount: (count: string) => string;
     cleanableNote: (size: string) => string;
     subfoldersCount: (count: number) => string;
@@ -89,16 +108,26 @@ export interface CopyBundle {
     loading: string;
     languageLabel: string;
     languageHint: string;
-    systemSectionLabel: string;
     autostartLabel: string;
     autostartHint: string;
-    lowDiskAlertLabel: string;
+    lowDiskAlertShort: string;
     lowDiskAlertHint: string;
-    allowlistLabel: string;
+    devToolsSection: string;
+    devModeLabel: string;
+    devModeHint: string;
+    openDevTools: string;
+    devToolsSubLabel: string;
+    backToSettings: string;
+    aiAccordionTitle: string;
+    aiStatusOllama: (model: string) => string;
+    aiStatusExternal: string;
+    aiStatusOff: string;
+    ignoredAccordionTitle: string;
     allowlistEmpty: string;
     allowlistHint: string;
     allowlistRestore: string;
     minFolderSize: string;
+    minFolderSizeShort: string;
     minSizeAria: string;
     aiEngineLabel: string;
     providerOllama: string;
@@ -141,6 +170,7 @@ export interface CopyBundle {
     updateAvailable: (latest: string, current: string) => string;
     updateLatest: (version: string) => string;
     settingsSaved: string;
+    settingsSaveError: (err: string) => string;
     modelsDetected: (list: string) => string;
     noModelsFound: string;
   };
@@ -261,7 +291,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
     tabs: {
       resumo: "Resumo",
       itens: "Itens",
-      dev: "Dev",
+      dev: "Ferramentas Dev",
       ajustes: "Ajustes",
       navLabel: "Navegação principal",
     },
@@ -269,7 +299,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       permanentWarning: "Ação permanente — não vai para a Lixeira",
     },
     header: {
-      updateIdle: "Update",
+      updateIdle: "Atualizar",
       checkingUpdate: "Checando…",
       installingUpdate: "Atualizando…",
       downloadingPct: (pct) => `Baixando ${pct}%…`,
@@ -297,18 +327,46 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       scanning: "Escaneando…",
       startingScan: "Iniciando varredura…",
       scanningPath: (path) => `Escaneando ${path}…`,
+      aiRefining: (count) =>
+        count === 1 ? "IA refinando 1 item…" : `IA refinando ${count} itens…`,
       cleanSafeCount: (count) => `Limpar Seguros (${count})`,
       safeLabel: (size) => `${size} seguros`,
       largestCulprits: "Maiores Vilões",
       viewAll: "Ver todos",
     },
+    storage: {
+      title: "Distribuição de Espaço",
+      clickToFilter: "Clique para filtrar",
+      categories: {
+        developer: "Desenvolvedor",
+        orphan: "Desinstalados",
+        browser: "Navegadores",
+        ai: "Modelos IA",
+        apps: "Apps",
+        other: "Caches e Logs",
+      },
+      hardlinksDedup: (count, saved) =>
+        `${count} hardlinks deduplicados · ${saved} não contados em dobro`,
+    },
     items: {
       emptyTitle: "Nenhum scan realizado",
       emptyDesc: "Execute uma varredura para listar as pastas pesadas e subpastas.",
+      searchPlaceholder: "Buscar pastas…",
+      searchAria: "Buscar pastas",
+      clearSearchAria: "Limpar busca",
+      sortAria: "Ordenar itens",
+      sortLargest: "Maiores",
+      sortOldest: "Mais antigos",
+      sortSafest: "Mais seguros",
       filterAll: "Todos",
+      filterOrphan: "Desinstalados",
+      orphanBadge: "Desinstalado",
+      aiChip: "IA",
+      clearCategoryFilterAria: "Remover filtro de categoria",
       cleanSafe: "Limpar Seguros",
       filterEmptyTitle: "Nenhum item neste filtro",
-      filterEmptyDesc: "Selecione outro nível de risco ou reescaneie.",
+      filterEmptyDesc: "Tente outro filtro, categoria ou termo de busca.",
+      resetFilters: "Limpar filtros",
       filesCount: (count) => `${count} arq`,
       cleanableNote: (size) => ` · ${size} limpáveis`,
       subfoldersCount: (count) => `Subpastas (${count})`,
@@ -351,16 +409,26 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Carregando ajustes…",
       languageLabel: "Idioma",
       languageHint: "Define o idioma da interface e das análises geradas pela IA.",
-      systemSectionLabel: "Sistema & Barra de Menus",
       autostartLabel: "Iniciar com o macOS",
       autostartHint: "Abre o Macleaner na barra de menus ao iniciar a sessão.",
-      lowDiskAlertLabel: "Alertar com pouco espaço (< 15% livre)",
+      lowDiskAlertShort: "Alerta de disco (<15%)",
       lowDiskAlertHint: "Envia uma notificação nativa quando o volume ficar abaixo de 15% livres.",
-      allowlistLabel: "Pastas Ignoradas (Allowlist)",
+      devToolsSection: "Ferramentas Dev",
+      devModeLabel: "Modo Desenvolvedor",
+      devModeHint: "Ativa limpeza avançada para Projetos, Xcode, Docker e Homebrew.",
+      openDevTools: "Abrir Ferramentas Dev",
+      devToolsSubLabel: "Projetos · Xcode · Docker · Ferram.",
+      backToSettings: "Ajustes",
+      aiAccordionTitle: "Classificação por IA",
+      aiStatusOllama: (model) => `Ollama · ${model}`,
+      aiStatusExternal: "API Externa",
+      aiStatusOff: "Desativada",
+      ignoredAccordionTitle: "Pastas Ignoradas",
       allowlistEmpty: "Nenhuma pasta ignorada. Use \"Ignorar sempre\" em Itens para pular pastas no scan.",
       allowlistHint: "Essas pastas são puladas no scan e na IA. Remova para analisar novamente.",
       allowlistRestore: "Remover",
       minFolderSize: "Tamanho mínimo de pasta",
+      minFolderSizeShort: "Tamanho mín.",
       minSizeAria: "Tamanho mínimo em megabytes",
       aiEngineLabel: "Motor de IA (executado apenas no scan)",
       providerOllama: "IA Local (Ollama)",
@@ -389,7 +457,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       trashError: (err) => `Erro ao mover para Lixeira: ${err}`,
       revealError: (err) => `Não foi possível abrir no Finder: ${err}`,
       pathIgnored: (name) => `"${name}" adicionada às pastas ignoradas`,
-      pathUnignored: (name) => `"${name}" removida da allowlist — reescaneie para analisar`,
+      pathUnignored: (name) => `"${name}" removida das pastas ignoradas — reescaneie para analisar`,
       ignoreError: (err) => `Erro ao atualizar pastas ignoradas: ${err}`,
       autostartError: (err) => `Erro ao configurar início automático: ${err}`,
       snapshotsLoadError: (err) => `Erro ao listar snapshots APFS: ${err}`,
@@ -405,6 +473,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       updateAvailable: (latest, current) => `Nova versão v${latest} disponível (atual: v${current})`,
       updateLatest: (version) => `Você já está na versão mais recente (v${version})`,
       settingsSaved: "Ajustes salvos",
+      settingsSaveError: (err) => `Falha ao salvar ajustes: ${err}`,
       modelsDetected: (list) => `Modelos detectados: ${list}`,
       noModelsFound: "Nenhum modelo encontrado no Ollama",
     },
@@ -418,7 +487,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         projects: "Projetos",
         xcode: "Xcode",
         docker: "Docker",
-        tools: "Tools",
+        tools: "Ferram.",
       },
       refreshAria: "Atualizar seção Dev",
       loading: "Inspecionando ambiente…",
@@ -547,7 +616,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
     tabs: {
       resumo: "Summary",
       itens: "Items",
-      dev: "Dev",
+      dev: "Developer Tools",
       ajustes: "Settings",
       navLabel: "Main navigation",
     },
@@ -583,18 +652,46 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       scanning: "Scanning…",
       startingScan: "Starting scan…",
       scanningPath: (path) => `Scanning ${path}…`,
+      aiRefining: (count) =>
+        count === 1 ? "AI refining 1 item…" : `AI refining ${count} items…`,
       cleanSafeCount: (count) => `Clean Safe (${count})`,
       safeLabel: (size) => `${size} safe`,
       largestCulprits: "Largest Culprits",
       viewAll: "View all",
     },
+    storage: {
+      title: "Storage Breakdown",
+      clickToFilter: "Click to filter",
+      categories: {
+        developer: "Developer",
+        orphan: "Uninstalled",
+        browser: "Browsers",
+        ai: "AI Models",
+        apps: "Apps",
+        other: "Caches & Logs",
+      },
+      hardlinksDedup: (count, saved) =>
+        `${count} hardlinks deduplicated · ${saved} not double-counted`,
+    },
     items: {
       emptyTitle: "No scan yet",
       emptyDesc: "Run a scan to inspect heavy folders and their subfolders.",
+      searchPlaceholder: "Search folders…",
+      searchAria: "Search folders",
+      clearSearchAria: "Clear search",
+      sortAria: "Sort items",
+      sortLargest: "Largest",
+      sortOldest: "Oldest",
+      sortSafest: "Safest",
       filterAll: "All",
+      filterOrphan: "Uninstalled",
+      orphanBadge: "Uninstalled",
+      aiChip: "AI",
+      clearCategoryFilterAria: "Clear category filter",
       cleanSafe: "Clean Safe",
       filterEmptyTitle: "No items in this filter",
-      filterEmptyDesc: "Choose another risk level or scan again.",
+      filterEmptyDesc: "Try another filter, category, or search term.",
+      resetFilters: "Reset filters",
       filesCount: (count) => `${count} files`,
       cleanableNote: (size) => ` · ${size} cleanable`,
       subfoldersCount: (count) => `Subfolders (${count})`,
@@ -637,16 +734,26 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Loading settings…",
       languageLabel: "Language",
       languageHint: "Sets the interface language and AI analysis summaries.",
-      systemSectionLabel: "System & Menu Bar",
       autostartLabel: "Launch at login",
       autostartHint: "Opens Macleaner in the menu bar when macOS starts.",
-      lowDiskAlertLabel: "Low disk alert (< 15% free)",
+      lowDiskAlertShort: "Low-disk alert (<15%)",
       lowDiskAlertHint: "Sends a native notification when free volume space drops below 15%.",
-      allowlistLabel: "Ignored Folders (Allowlist)",
+      devToolsSection: "Developer Tools",
+      devModeLabel: "Developer Mode",
+      devModeHint: "Enable advanced cleanup tools for Projects, Xcode, Docker, and Homebrew.",
+      openDevTools: "Open Developer Tools",
+      devToolsSubLabel: "Projects · Xcode · Docker · Tools",
+      backToSettings: "Settings",
+      aiAccordionTitle: "AI Classification",
+      aiStatusOllama: (model) => `Ollama · ${model}`,
+      aiStatusExternal: "External API",
+      aiStatusOff: "Off",
+      ignoredAccordionTitle: "Ignored Folders",
       allowlistEmpty: "No ignored folders yet. Use \"Ignore always\" in Items to skip folders during scans.",
       allowlistHint: "These folders are skipped during scans and AI analysis. Remove one to scan it again.",
       allowlistRestore: "Remove",
       minFolderSize: "Minimum folder size",
+      minFolderSizeShort: "Min. size",
       minSizeAria: "Minimum size in megabytes",
       aiEngineLabel: "AI Engine (runs only during scan)",
       providerOllama: "Local AI (Ollama)",
@@ -691,6 +798,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       updateAvailable: (latest, current) => `New version v${latest} available (current: v${current})`,
       updateLatest: (version) => `You're on the latest version (v${version})`,
       settingsSaved: "Settings saved",
+      settingsSaveError: (err) => `Failed to save settings: ${err}`,
       modelsDetected: (list) => `Detected models: ${list}`,
       noModelsFound: "No models installed in Ollama",
     },
@@ -833,7 +941,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
     tabs: {
       resumo: "Resumen",
       itens: "Ítems",
-      dev: "Dev",
+      dev: "Herramientas Dev",
       ajustes: "Ajustes",
       navLabel: "Navegación principal",
     },
@@ -841,7 +949,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       permanentWarning: "Acción permanente — no va a la Papelera",
     },
     header: {
-      updateIdle: "Update",
+      updateIdle: "Actualizar",
       checkingUpdate: "Buscando…",
       installingUpdate: "Actualizando…",
       downloadingPct: (pct) => `Bajando ${pct}%…`,
@@ -869,18 +977,46 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       scanning: "Escaneando…",
       startingScan: "Iniciando escaneo…",
       scanningPath: (path) => `Escaneando ${path}…`,
+      aiRefining: (count) =>
+        count === 1 ? "IA refinando 1 ítem…" : `IA refinando ${count} ítems…`,
       cleanSafeCount: (count) => `Limpiar Seguros (${count})`,
       safeLabel: (size) => `${size} seguros`,
       largestCulprits: "Mayores Ocupantes",
       viewAll: "Ver todos",
     },
+    storage: {
+      title: "Desglose de Espacio",
+      clickToFilter: "Clic para filtrar",
+      categories: {
+        developer: "Desarrollo",
+        orphan: "Desinstaladas",
+        browser: "Navegadores",
+        ai: "Modelos IA",
+        apps: "Apps",
+        other: "Cachés y Logs",
+      },
+      hardlinksDedup: (count, saved) =>
+        `${count} enlaces duros deduplicados · ${saved} sin doble conteo`,
+    },
     items: {
       emptyTitle: "Sin escaneo aún",
       emptyDesc: "Ejecuta un escaneo para listar las carpetas pesadas y subcarpetas.",
+      searchPlaceholder: "Buscar carpetas…",
+      searchAria: "Buscar carpetas",
+      clearSearchAria: "Limpiar búsqueda",
+      sortAria: "Ordenar ítems",
+      sortLargest: "Más grandes",
+      sortOldest: "Más antiguos",
+      sortSafest: "Más seguros",
       filterAll: "Todos",
+      filterOrphan: "Desinstaladas",
+      orphanBadge: "Desinstalada",
+      aiChip: "IA",
+      clearCategoryFilterAria: "Quitar filtro de categoría",
       cleanSafe: "Limpiar Seguros",
       filterEmptyTitle: "Sin elementos en este filtro",
-      filterEmptyDesc: "Elige otro nivel de riesgo o escanea de nuevo.",
+      filterEmptyDesc: "Prueba otro filtro, categoría o término de búsqueda.",
+      resetFilters: "Restablecer filtros",
       filesCount: (count) => `${count} arch`,
       cleanableNote: (size) => ` · ${size} limpiables`,
       subfoldersCount: (count) => `Subcarpetas (${count})`,
@@ -923,16 +1059,26 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Cargando ajustes…",
       languageLabel: "Idioma",
       languageHint: "Define el idioma de la interfaz y del análisis de IA.",
-      systemSectionLabel: "Sistema y Barra de Menús",
       autostartLabel: "Iniciar con macOS",
       autostartHint: "Abre Macleaner en la barra de menú al iniciar sesión.",
-      lowDiskAlertLabel: "Alerta de poco espacio (< 15% libre)",
+      lowDiskAlertShort: "Alerta de disco (<15%)",
       lowDiskAlertHint: "Envía una notificación nativa cuando el volumen cae del 15% libre.",
-      allowlistLabel: "Carpetas Ignoradas (Allowlist)",
+      devToolsSection: "Herramientas Dev",
+      devModeLabel: "Modo Desarrollador",
+      devModeHint: "Activa limpieza avanzada para Proyectos, Xcode, Docker y Homebrew.",
+      openDevTools: "Abrir Herramientas Dev",
+      devToolsSubLabel: "Proyectos · Xcode · Docker · Herram.",
+      backToSettings: "Ajustes",
+      aiAccordionTitle: "Clasificación por IA",
+      aiStatusOllama: (model) => `Ollama · ${model}`,
+      aiStatusExternal: "API Externa",
+      aiStatusOff: "Desactivada",
+      ignoredAccordionTitle: "Carpetas Ignoradas",
       allowlistEmpty: "Ninguna carpeta ignorada. Usa \"Ignorar siempre\" en Ítems para omitir carpetas en el escaneo.",
       allowlistHint: "Estas carpetas se omiten en el escaneo y en la IA. Quita una para volver a analizarla.",
       allowlistRestore: "Quitar",
       minFolderSize: "Tamaño mínimo de carpeta",
+      minFolderSizeShort: "Tamaño mín.",
       minSizeAria: "Tamaño mínimo en megabytes",
       aiEngineLabel: "Motor de IA (solo durante el escaneo)",
       providerOllama: "IA Local (Ollama)",
@@ -977,6 +1123,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       updateAvailable: (latest, current) => `Nueva versión v${latest} disponible (actual: v${current})`,
       updateLatest: (version) => `Ya tienes la versión más reciente (v${version})`,
       settingsSaved: "Ajustes guardados",
+      settingsSaveError: (err) => `Error al guardar ajustes: ${err}`,
       modelsDetected: (list) => `Modelos detectados: ${list}`,
       noModelsFound: "No se encontraron modelos en Ollama",
     },
@@ -990,7 +1137,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         projects: "Proyectos",
         xcode: "Xcode",
         docker: "Docker",
-        tools: "Tools",
+        tools: "Herram.",
       },
       refreshAria: "Actualizar sección Dev",
       loading: "Inspeccionando entorno…",
@@ -1116,7 +1263,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
 };
 
 export function getCopy(lang: AppLanguage): CopyBundle {
-  return BUNDLES[lang] ?? BUNDLES["pt-br"];
+  return BUNDLES[lang] ?? BUNDLES.en;
 }
 
 export function formatInt(value: number, lang: AppLanguage): string {
