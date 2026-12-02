@@ -8,11 +8,13 @@ import {
   Code2,
   Cpu,
   EyeOff,
+  FileCode2,
   FolderOpen,
   FolderSearch,
   Globe,
   HardDrive,
   History,
+  PackageX,
   RefreshCw,
   ScanSearch,
   Search,
@@ -34,6 +36,10 @@ import {
   getCopy,
 } from "./i18n";
 import { createStorageBreakdownCard, getItemStorageCategory } from "./storage-bar";
+import {
+  createUninstallerPanel,
+  type UninstallerConfirmRequest,
+} from "./uninstaller-panel";
 import type {
   AiConfig,
   AiProvider,
@@ -44,6 +50,7 @@ import type {
   RiskLevel,
   ScanEvent,
   ScanItem,
+  ScanProfile,
   ScanSummary,
   SnapshotDeleteResult,
   SnapshotListResult,
@@ -51,6 +58,7 @@ import type {
   TrashResult,
   UpdateCheckResult,
   UpdateInstallEvent,
+  UserRulesStatus,
 } from "./types";
 
 type TabId = "resumo" | "itens" | "ajustes";
@@ -75,6 +83,14 @@ type PendingConfirmAction =
   | {
       kind: "dev";
       originTab: "ajustes";
+      isPermanent: boolean;
+      getLabel: () => string;
+      getActionLabel: (inProgress: boolean) => string;
+      onConfirm: () => Promise<void>;
+    }
+  | {
+      kind: "uninstaller";
+      originTab: "resumo";
       isPermanent: boolean;
       getLabel: () => string;
       getActionLabel: (inProgress: boolean) => string;
@@ -120,13 +136,19 @@ interface AppViewState {
   detectingModels: boolean;
   savingSettings: boolean;
   devSubViewOpen: boolean;
+  uninstallerSubViewOpen: boolean;
   settingsAiAccordionOpen: boolean;
   settingsIgnoredAccordionOpen: boolean;
+  settingsRulesLogsAccordionOpen: boolean;
+  userRulesStatus: UserRulesStatus | null;
+  openingUserRules: boolean;
+  reloadingUserRules: boolean;
+  openingLogs: boolean;
 }
 
 const state: AppViewState = {
   activeTab: "resumo",
-  appVersion: "0.3.0",
+  appVersion: "0.4.0",
   language: "en",
   languageSeq: 0,
   updateResult: null,
@@ -163,8 +185,14 @@ const state: AppViewState = {
   detectingModels: false,
   savingSettings: false,
   devSubViewOpen: false,
+  uninstallerSubViewOpen: false,
   settingsAiAccordionOpen: false,
   settingsIgnoredAccordionOpen: false,
+  settingsRulesLogsAccordionOpen: false,
+  userRulesStatus: null,
+  openingUserRules: false,
+  reloadingUserRules: false,
+  openingLogs: false,
 };
 
 const panelResumo = mustEl<HTMLElement>("#panel-resumo");
@@ -187,12 +215,14 @@ const toastEl = mustEl<HTMLElement>("#toast");
 const tabButtons = [tabResumoBtn, tabItensBtn, tabAjustesBtn];
 
 const devMountEl = el("div", "dev-subview-mount");
+const uninstallerMountEl = el("div", "dev-subview-mount");
 
 const devPanel = createDevPanel({
   container: devMountEl,
   isVisible: () => state.activeTab === "ajustes" && state.devSubViewOpen,
   getLanguage: () => state.language,
-  isGlobalBusy: () => state.scanning || state.trashing || state.deletingSnapshots,
+  isGlobalBusy: () =>
+    state.scanning || state.trashing || state.deletingSnapshots || uninstallerPanel.isBusy(),
   requestConfirm: (req: DevConfirmRequest) => {
     state.pendingConfirm = {
       kind: "dev",
@@ -218,7 +248,46 @@ const devPanel = createDevPanel({
     await refreshDiskHealth();
     syncAtmosphere();
     updateChrome();
-    if (state.activeTab === "resumo") {
+    if (state.activeTab === "resumo" && !state.uninstallerSubViewOpen) {
+      renderResumo();
+    } else if (state.activeTab === "itens") {
+      renderItens();
+    }
+  },
+});
+
+const uninstallerPanel = createUninstallerPanel({
+  container: uninstallerMountEl,
+  isVisible: () => state.activeTab === "resumo" && state.uninstallerSubViewOpen,
+  getLanguage: () => state.language,
+  isGlobalBusy: () =>
+    state.scanning || state.trashing || state.deletingSnapshots || devPanel.isBusy(),
+  requestConfirm: (req: UninstallerConfirmRequest) => {
+    state.pendingConfirm = {
+      kind: "uninstaller",
+      originTab: "resumo",
+      ...req,
+    };
+    updateConfirmBar();
+  },
+  clearConfirm: (force = false) => {
+    if (state.pendingConfirm?.kind === "uninstaller" && (force || !isMutating())) {
+      state.pendingConfirm = null;
+      updateConfirmBar();
+    }
+  },
+  showToast,
+  revealInFinder,
+  onStateChange: () => {
+    updateChrome();
+    updateConfirmBar();
+  },
+  onUninstalled: async (trashedPaths: string[], cleanedItems?: CleanedPathItem[]) => {
+    reconcileSummaryAfterTrash(trashedPaths, cleanedItems);
+    await refreshDiskHealth();
+    syncAtmosphere();
+    updateChrome();
+    if (state.activeTab === "resumo" && !state.uninstallerSubViewOpen) {
       renderResumo();
     } else if (state.activeTab === "itens") {
       renderItens();
@@ -241,11 +310,16 @@ let itemsShell: ItemsViewShell | null = null;
 let shouldScrollHighlightedIntoView = false;
 
 function isMutating(): boolean {
-  return state.trashing || state.deletingSnapshots || devPanel.isBusy();
+  return (
+    state.trashing ||
+    state.deletingSnapshots ||
+    devPanel.isBusy() ||
+    uninstallerPanel.isBusy()
+  );
 }
 
 function isScanningAny(): boolean {
-  return state.scanning || devPanel.isScanning();
+  return state.scanning || devPanel.isScanning() || uninstallerPanel.isLoading();
 }
 
 let toastTimer: number | undefined;
@@ -305,9 +379,13 @@ const tabScrollTop: Record<TabId, number> = {
   ajustes: 0,
 };
 let devSubViewScrollTop = 0;
+let uninstallerSubViewScrollTop = 0;
 
 function getTabScrollContainer(tab: TabId): HTMLElement | null {
   if (tab === "resumo") {
+    if (state.uninstallerSubViewOpen) {
+      return uninstallerMountEl.querySelector<HTMLElement>(".uninstaller-list");
+    }
     return panelResumo;
   }
   if (tab === "itens") {
@@ -326,6 +404,8 @@ function saveTabScroll(tab: TabId): void {
   }
   if (tab === "ajustes" && state.devSubViewOpen) {
     devSubViewScrollTop = scroller.scrollTop;
+  } else if (tab === "resumo" && state.uninstallerSubViewOpen) {
+    uninstallerSubViewScrollTop = scroller.scrollTop;
   } else {
     tabScrollTop[tab] = scroller.scrollTop;
   }
@@ -338,9 +418,41 @@ function restoreTabScroll(tab: TabId): void {
   }
   if (tab === "ajustes" && state.devSubViewOpen) {
     scroller.scrollTop = devSubViewScrollTop;
+  } else if (tab === "resumo" && state.uninstallerSubViewOpen) {
+    scroller.scrollTop = uninstallerSubViewScrollTop;
   } else {
     scroller.scrollTop = tabScrollTop[tab];
   }
+}
+
+function openUninstallerSubView(): void {
+  if (state.activeTab === "resumo" && state.uninstallerSubViewOpen) {
+    return;
+  }
+  saveTabScroll(state.activeTab);
+  state.uninstallerSubViewOpen = true;
+  if (state.pendingConfirm && !isMutating()) {
+    state.pendingConfirm = null;
+    updateConfirmBar();
+  }
+  if (state.activeTab !== "resumo") {
+    setActiveTab("resumo");
+    return;
+  }
+  renderResumo(true);
+  uninstallerPanel.activate();
+  restoreTabScroll("resumo");
+}
+
+function exitUninstallerSubView(): void {
+  if (!state.uninstallerSubViewOpen || uninstallerPanel.isBusy() || isMutating()) {
+    return;
+  }
+  saveTabScroll("resumo");
+  uninstallerPanel.deactivate();
+  state.uninstallerSubViewOpen = false;
+  renderResumo();
+  restoreTabScroll("resumo");
 }
 
 function openDevSubView(): void {
@@ -375,7 +487,14 @@ function setActiveTab(tab: TabId): void {
     exitDevSubView();
     return;
   }
+  if (tab === "resumo" && state.activeTab === "resumo" && state.uninstallerSubViewOpen) {
+    exitUninstallerSubView();
+    return;
+  }
   saveTabScroll(state.activeTab);
+  if (state.activeTab === "resumo" && state.uninstallerSubViewOpen && tab !== "resumo") {
+    uninstallerPanel.deactivate();
+  }
   state.activeTab = tab;
   for (const btn of tabButtons) {
     const isMatch = btn.dataset.tab === tab;
@@ -389,9 +508,13 @@ function setActiveTab(tab: TabId): void {
     state.pendingConfirm = null;
   }
   const activatingDev = tab === "ajustes" && state.devSubViewOpen;
-  renderActiveTab(activatingDev);
+  const activatingUninstaller = tab === "resumo" && state.uninstallerSubViewOpen;
+  renderActiveTab(activatingDev, activatingUninstaller);
   if (activatingDev) {
     devPanel.activate();
+  }
+  if (activatingUninstaller) {
+    uninstallerPanel.activate();
   }
   restoreTabScroll(tab);
 }
@@ -463,6 +586,22 @@ function updateChrome(): void {
   if (devBackBtn) {
     devBackBtn.disabled = devPanel.isBusy() || isMutating();
   }
+
+  const uninstallerBackBtn = document.getElementById(
+    "uninstaller-back-btn",
+  ) as HTMLButtonElement | null;
+  if (uninstallerBackBtn) {
+    uninstallerBackBtn.disabled = uninstallerPanel.isBusy() || isMutating();
+  }
+
+  const uninstallerRefreshBtn = document.getElementById(
+    "uninstaller-refresh-btn",
+  ) as HTMLButtonElement | null;
+  if (uninstallerRefreshBtn) {
+    uninstallerRefreshBtn.disabled =
+      uninstallerPanel.isLoading() || uninstallerPanel.isBusy() || isMutating();
+    uninstallerRefreshBtn.classList.toggle("is-spinning", uninstallerPanel.isLoading());
+  }
 }
 
 function updateConfirmBar(): void {
@@ -487,6 +626,8 @@ function updateConfirmBar(): void {
     actionLabel = state.deletingSnapshots ? copy.snapshots.removing : copy.snapshots.confirmAction;
   } else if (pending.kind === "dev") {
     actionLabel = pending.getActionLabel(devPanel.isBusy());
+  } else if (pending.kind === "uninstaller") {
+    actionLabel = pending.getActionLabel(uninstallerPanel.isBusy());
   } else {
     actionLabel = state.trashing ? copy.items.moving : copy.items.moveToTrash;
   }
@@ -514,12 +655,12 @@ function updateConfirmBar(): void {
   document.documentElement.style.setProperty("--toast-bottom", `${offset}px`);
 }
 
-function renderActiveTab(skipDevRender = false): void {
+function renderActiveTab(skipDevRender = false, skipUninstallerRender = false): void {
   syncAtmosphere();
   updateChrome();
   updateConfirmBar();
   if (state.activeTab === "resumo") {
-    renderResumo();
+    renderResumo(skipUninstallerRender);
   } else if (state.activeTab === "itens") {
     renderItens();
   } else {
@@ -539,11 +680,77 @@ function createAiRefiningPill(): HTMLElement {
   return pill;
 }
 
-function renderResumo(): void {
-  const prevScroll = panelResumo.scrollTop;
+function renderResumo(skipUninstallerRender = false): void {
   const copy = getCopy(state.language);
-  panelResumo.replaceChildren();
 
+  if (state.uninstallerSubViewOpen) {
+    panelResumo.classList.add("is-uninstaller-subview");
+    const existingHeader = panelResumo.querySelector<HTMLElement>(".dev-subview-header");
+    if (uninstallerMountEl.parentElement === panelResumo && existingHeader) {
+      const backBtn = existingHeader.querySelector<HTMLButtonElement>("#uninstaller-back-btn");
+      if (backBtn) {
+        backBtn.disabled = uninstallerPanel.isBusy() || isMutating();
+        const backLabel = backBtn.querySelector<HTMLElement>(".dev-back-label");
+        if (backLabel) {
+          backLabel.textContent = copy.summary.backToSummary;
+        }
+      }
+      const titleEl = existingHeader.querySelector<HTMLElement>(".section-heading");
+      if (titleEl) {
+        titleEl.textContent = copy.uninstaller.title;
+      }
+      const refreshBtn = existingHeader.querySelector<HTMLButtonElement>("#uninstaller-refresh-btn");
+      if (refreshBtn) {
+        refreshBtn.disabled =
+          uninstallerPanel.isLoading() || uninstallerPanel.isBusy() || isMutating();
+        refreshBtn.classList.toggle("is-spinning", uninstallerPanel.isLoading());
+        refreshBtn.setAttribute("aria-label", copy.uninstaller.refreshAria);
+        refreshBtn.title = copy.uninstaller.refreshAria;
+      }
+    } else {
+      panelResumo.replaceChildren();
+
+      const header = el("div", "dev-subview-header");
+      const backBtn = el("button", "btn btn-ghost btn-xs dev-back-btn");
+      backBtn.id = "uninstaller-back-btn";
+      backBtn.type = "button";
+      backBtn.disabled = uninstallerPanel.isBusy() || isMutating();
+      backBtn.append(
+        icon(ChevronLeft, 13),
+        el("span", "dev-back-label", copy.summary.backToSummary),
+      );
+      backBtn.addEventListener("click", () => {
+        exitUninstallerSubView();
+      });
+
+      const titleWrap = el("div", "heading-with-icon");
+      titleWrap.append(icon(PackageX, 13), el("h2", "section-heading", copy.uninstaller.title));
+
+      const refreshBtn = el("button", "btn btn-ghost btn-icon-xs");
+      refreshBtn.id = "uninstaller-refresh-btn";
+      refreshBtn.type = "button";
+      refreshBtn.disabled =
+        uninstallerPanel.isLoading() || uninstallerPanel.isBusy() || isMutating();
+      refreshBtn.classList.toggle("is-spinning", uninstallerPanel.isLoading());
+      refreshBtn.setAttribute("aria-label", copy.uninstaller.refreshAria);
+      refreshBtn.title = copy.uninstaller.refreshAria;
+      refreshBtn.append(icon(RefreshCw, 12));
+      refreshBtn.addEventListener("click", () => {
+        uninstallerPanel.refresh();
+      });
+
+      header.append(backBtn, titleWrap, refreshBtn);
+      panelResumo.append(header, uninstallerMountEl);
+    }
+    if (!skipUninstallerRender) {
+      uninstallerPanel.render();
+    }
+    return;
+  }
+
+  const prevScroll = panelResumo.scrollTop;
+  panelResumo.classList.remove("is-uninstaller-subview");
+  panelResumo.replaceChildren();
   const diskSection = el("section", "aqua-panel");
   const diskHead = el("div", "surface-row");
   const diskTitleWrap = el("div", "heading-with-icon");
@@ -607,11 +814,41 @@ function renderResumo(): void {
   const scanTitleWrap = el("div", "heading-with-icon");
   scanTitleWrap.append(icon(ScanSearch, 14), el("h2", "section-heading", copy.summary.smartCleanup));
   scanHead.append(scanTitleWrap);
+  const scanHeadRight = el("div", "scan-head-right");
+  const activeProfile: ScanProfile =
+    state.settingsDraft?.scanProfile ?? state.aiConfig?.scanProfile ?? "full";
+  const profileLabel =
+    activeProfile === "full" ? copy.settings.profileFull : copy.settings.profileFast;
+  const profilePill = el(
+    "button",
+    `profile-pill${activeProfile === "full" ? " is-full" : ""}`,
+    profileLabel,
+  );
+  profilePill.id = "summary-profile-pill";
+  profilePill.type = "button";
+  profilePill.disabled = !state.aiConfig || isScanningAny() || isMutating();
+  profilePill.title = copy.summary.profileBadgeHint(profileLabel);
+  profilePill.setAttribute("aria-label", copy.summary.profileBadgeHint(profileLabel));
+  profilePill.addEventListener("click", () => {
+    if (!state.aiConfig) {
+      return;
+    }
+    const currentProfile: ScanProfile =
+      state.settingsDraft?.scanProfile ?? state.aiConfig.scanProfile ?? "full";
+    const nextProfile: ScanProfile = currentProfile === "full" ? "fast" : "full";
+    if (!state.settingsDraft) {
+      state.settingsDraft = sanitizeAiConfigForSave(state.aiConfig);
+    }
+    state.settingsDraft.scanProfile = nextProfile;
+    void saveScanProfilePreference(nextProfile, true);
+  });
+  scanHeadRight.append(profilePill);
   if (state.summary) {
-    scanHead.append(
+    scanHeadRight.append(
       el("span", "muted tabular", `${formatInt(state.summary.durationMs, state.language)} ms`),
     );
   }
+  scanHead.append(scanHeadRight);
 
   const figures = el("div", "telemetry-figures");
   const totalText = state.summary
@@ -698,6 +935,7 @@ function renderResumo(): void {
   }
 
   panelResumo.append(buildSnapshotsSection());
+  panelResumo.append(buildUninstallerEntryCard());
 
   if (state.summary && state.summary.items.length > 0) {
     const villainsSection = el("section", "aqua-panel");
@@ -744,6 +982,36 @@ function renderResumo(): void {
     panelResumo.append(villainsSection);
   }
   panelResumo.scrollTop = prevScroll;
+}
+
+function buildUninstallerEntryCard(): HTMLElement {
+  const copy = getCopy(state.language);
+  const section = el("section", "aqua-panel settings-compact-panel uninstaller-entry-panel");
+  const navBtn = el("button", "settings-nav-row uninstaller-entry-btn");
+  navBtn.id = "open-uninstaller-btn";
+  navBtn.type = "button";
+
+  const iconWrap = el("span", "uninstaller-entry-icon");
+  iconWrap.append(icon(PackageX, 14));
+
+  const navInfo = el("span", "settings-nav-info");
+  navInfo.append(
+    el("span", "settings-nav-title", copy.summary.uninstallerTitle),
+    el("span", "settings-nav-sub", copy.summary.uninstallerSubtitle),
+  );
+
+  const trailing = el("span", "uninstaller-entry-trailing");
+  trailing.append(el("kbd", "shortcut-chip", "⌘U"));
+  const chevron = el("span", "settings-nav-chevron");
+  chevron.append(icon(ChevronRight, 14));
+  trailing.append(chevron);
+
+  navBtn.append(iconWrap, navInfo, trailing);
+  navBtn.addEventListener("click", () => {
+    openUninstallerSubView();
+  });
+  section.append(navBtn);
+  return section;
 }
 
 function buildSnapshotsSection(): HTMLElement {
@@ -1514,6 +1782,37 @@ function renderAjustes(skipDevRender = false): void {
   });
   langRow.append(langLabel, langSelect);
 
+  // 1b. Scan profile inline row (Fast | Full)
+  const profileRow = el("div", "setting-inline-row");
+  const profileLabel = el("span", "setting-row-label", copy.settings.scanProfileLabel);
+  profileLabel.title = copy.settings.scanProfileHint;
+
+  const activeProfile: ScanProfile = draft.scanProfile ?? "full";
+  const profileChips = el("div", "size-chips");
+  profileChips.setAttribute("role", "group");
+  profileChips.setAttribute("aria-label", copy.settings.scanProfileAria);
+  const profileOptions: Array<{ value: ScanProfile; label: string }> = [
+    { value: "fast", label: copy.settings.profileFast },
+    { value: "full", label: copy.settings.profileFull },
+  ];
+  for (const opt of profileOptions) {
+    const chip = el("button", "size-chip", opt.label);
+    const active = activeProfile === opt.value;
+    chip.id = `profile-chip-${opt.value}`;
+    chip.type = "button";
+    chip.classList.toggle("is-active", active);
+    chip.setAttribute("aria-pressed", String(active));
+    chip.addEventListener("click", () => {
+      if ((draft.scanProfile ?? "full") === opt.value) {
+        return;
+      }
+      draft.scanProfile = opt.value;
+      void saveScanProfilePreference(opt.value, false);
+    });
+    profileChips.append(chip);
+  }
+  profileRow.append(profileLabel, profileChips);
+
   // 1b. Min size quick-chips inline row
   const minRow = el("div", "setting-inline-row");
   const minLabel = el("span", "setting-row-label", copy.settings.minFolderSizeShort);
@@ -1572,7 +1871,7 @@ function renderAjustes(skipDevRender = false): void {
   });
   alertRow.append(alertSwitch);
 
-  generalPanel.append(langRow, minRow, autostartRow, alertRow);
+  generalPanel.append(langRow, profileRow, minRow, autostartRow, alertRow);
 
   // 2. Developer Tools (compact panel)
   const devPanelCard = el("section", "aqua-panel settings-compact-panel");
@@ -1844,7 +2143,107 @@ function renderAjustes(skipDevRender = false): void {
   }
   ignoredDetails.append(ignoredSummary, ignoredBody);
 
-  root.append(generalPanel, devPanelCard, aiDetails, ignoredDetails);
+  // 5. Collapsible Accordion: Rules & Diagnostics
+  const rulesLogsDetails = el("details", "aqua-accordion");
+  rulesLogsDetails.id = "accordion-rules-logs";
+  rulesLogsDetails.open = state.settingsRulesLogsAccordionOpen;
+  rulesLogsDetails.addEventListener("toggle", () => {
+    state.settingsRulesLogsAccordionOpen = rulesLogsDetails.open;
+  });
+
+  const rulesLogsSummary = el("summary", "aqua-accordion-summary");
+  const rulesLogsTitleWrap = el("span", "heading-with-icon");
+  rulesLogsTitleWrap.append(
+    icon(FileCode2, 13),
+    el("span", "section-heading", copy.settings.rulesLogsAccordionTitle),
+  );
+
+  const rulesStatus = state.userRulesStatus;
+  const rulesHasError = Boolean(rulesStatus?.error);
+  const rulesCount = rulesStatus?.customRuleCount ?? 0;
+  const rulesLogsRight = el("span", "accordion-right");
+  const rulesBadgeClass = rulesHasError
+    ? "accordion-badge is-error"
+    : rulesCount > 0
+      ? "accordion-badge is-active tabular"
+      : "accordion-badge tabular";
+  const rulesBadgeText = rulesHasError
+    ? copy.settings.rulesBadgeError
+    : copy.settings.rulesBadgeCount(rulesCount);
+  const rulesBadge = el("span", rulesBadgeClass, rulesBadgeText);
+  rulesBadge.title = rulesStatus?.error ?? rulesStatus?.path ?? rulesBadgeText;
+
+  const rulesChev = el("span", "accordion-chevron");
+  rulesChev.append(icon(ChevronRight, 13));
+  rulesLogsRight.append(rulesBadge, rulesChev);
+  rulesLogsSummary.append(rulesLogsTitleWrap, rulesLogsRight);
+
+  const rulesLogsBody = el("div", "aqua-accordion-body");
+
+  const rulesRow = el("div", "diag-row");
+  const rulesInfo = el("div", "diag-info");
+  const rulesTitleEl = el("span", "diag-title", copy.settings.customRulesTitle);
+  rulesTitleEl.title = rulesStatus?.path ?? "user_rules.toml";
+  rulesInfo.append(rulesTitleEl);
+  const rulesSubEl = el(
+    "span",
+    "muted diag-sub",
+    rulesStatus?.error ? "user_rules.toml" : copy.settings.customRulesCount(rulesCount),
+  );
+  rulesSubEl.title = rulesStatus?.path ?? "user_rules.toml";
+  rulesInfo.append(rulesSubEl);
+
+  const rulesActions = el("div", "diag-actions");
+  const openRulesBtn = el("button", "btn btn-ghost btn-xs", copy.settings.customRulesOpen);
+  openRulesBtn.id = "open-user-rules-btn";
+  openRulesBtn.type = "button";
+  openRulesBtn.disabled = state.openingUserRules || state.reloadingUserRules;
+  openRulesBtn.addEventListener("click", () => {
+    void openUserRulesFile();
+  });
+
+  const reloadRulesBtn = el(
+    "button",
+    "btn btn-secondary btn-xs",
+    state.reloadingUserRules
+      ? copy.settings.customRulesReloading
+      : copy.settings.customRulesReload,
+  );
+  reloadRulesBtn.id = "reload-user-rules-btn";
+  reloadRulesBtn.type = "button";
+  reloadRulesBtn.disabled = state.reloadingUserRules || state.openingUserRules;
+  reloadRulesBtn.addEventListener("click", () => {
+    void reloadUserRules();
+  });
+  rulesActions.append(openRulesBtn, reloadRulesBtn);
+  rulesRow.append(rulesInfo, rulesActions);
+
+  const logsRow = el("div", "diag-row");
+  const logsInfo = el("div", "diag-info");
+  logsInfo.append(
+    el("span", "diag-title", copy.settings.diagnosticLogsTitle),
+    el("span", "muted diag-sub", copy.settings.diagnosticLogsHint),
+  );
+  const logsActions = el("div", "diag-actions");
+  const openLogsBtn = el("button", "btn btn-ghost btn-xs");
+  openLogsBtn.id = "open-logs-folder-btn";
+  openLogsBtn.type = "button";
+  openLogsBtn.disabled = state.openingLogs;
+  openLogsBtn.append(icon(FolderOpen, 11), document.createTextNode(copy.settings.openLogs));
+  openLogsBtn.addEventListener("click", () => {
+    void openLogsFolder();
+  });
+  logsActions.append(openLogsBtn);
+  logsRow.append(logsInfo, logsActions);
+
+  rulesLogsBody.append(rulesRow);
+  if (rulesStatus?.error) {
+    rulesLogsBody.append(el("p", "inline-error rules-error-block", rulesStatus.error));
+  }
+  rulesLogsBody.append(logsRow);
+  rulesLogsDetails.append(rulesLogsSummary, rulesLogsBody);
+
+  root.append(generalPanel, devPanelCard, aiDetails, ignoredDetails, rulesLogsDetails);
   panelAjustes.append(root);
   panelAjustes.scrollTop = prevScroll;
   if (focusedId) {
@@ -1940,7 +2339,7 @@ async function refreshSnapshots(silent: boolean): Promise<void> {
     return;
   }
   state.loadingSnapshots = true;
-  if (state.activeTab === "resumo") {
+  if (state.activeTab === "resumo" && !state.uninstallerSubViewOpen) {
     renderResumo();
   }
 
@@ -1961,7 +2360,7 @@ async function refreshSnapshots(silent: boolean): Promise<void> {
     }
   } finally {
     state.loadingSnapshots = false;
-    if (state.activeTab === "resumo") {
+    if (state.activeTab === "resumo" && !state.uninstallerSubViewOpen) {
       renderResumo();
     }
   }
@@ -2121,7 +2520,7 @@ async function runScan(): Promise<void> {
       state.scanProgressText = /^(?:IA|AI) \(/.test(msg.data.currentPath)
         ? msg.data.currentPath
         : getCopy(state.language).summary.scanningPath(msg.data.currentPath);
-      if (state.activeTab === "resumo") {
+      if (state.activeTab === "resumo" && !state.uninstallerSubViewOpen) {
         const descEl = document.getElementById("scan-progress-desc");
         if (descEl) {
           descEl.textContent = state.scanProgressText;
@@ -2133,6 +2532,7 @@ async function runScan(): Promise<void> {
   let completedSummary: ScanSummary | null = null;
 
   try {
+    await configSaveQueue;
     const summary = await invoke<ScanSummary>("scan_system", {
       minMb: state.aiConfig?.minMb ?? null,
       onEvent: channel,
@@ -2203,7 +2603,10 @@ function normalizeMacPath(rawPath: string): string {
 
 function sanitizeAiConfigForSave(cfg: AiConfig): AiConfig {
   const { devProjectRoots: _roots, devRootsInitialized: _init, ...clean } = cfg;
-  return clean;
+  return {
+    ...clean,
+    scanProfile: clean.scanProfile ?? "full",
+  };
 }
 
 function invalidateStaleSnapshotConfirm(): void {
@@ -2555,6 +2958,107 @@ async function saveLanguagePreference(language: AppLanguage): Promise<void> {
   }
 }
 
+let profileSaveSeq = 0;
+
+async function saveScanProfilePreference(
+  scanProfile: ScanProfile,
+  notifyToast: boolean,
+): Promise<void> {
+  if (!state.aiConfig) {
+    return;
+  }
+  profileSaveSeq += 1;
+  const seq = profileSaveSeq;
+  renderActiveTab();
+  try {
+    const saved = await enqueueConfigSave((base) => ({ ...base, scanProfile }));
+    const resolved = saved.scanProfile ?? scanProfile;
+    if (seq === profileSaveSeq) {
+      if (state.settingsDraft) {
+        state.settingsDraft.scanProfile = resolved;
+      }
+      if (notifyToast) {
+        const c = getCopy(state.language);
+        const label = resolved === "full" ? c.settings.profileFull : c.settings.profileFast;
+        showToast(c.toasts.profileSwitched(label));
+      }
+    }
+  } catch (err) {
+    if (seq === profileSaveSeq) {
+      if (state.settingsDraft && state.aiConfig) {
+        state.settingsDraft.scanProfile = state.aiConfig.scanProfile ?? "full";
+      }
+      showToast(getCopy(state.language).toasts.settingsSaveError(String(err)));
+    }
+  } finally {
+    if (seq === profileSaveSeq) {
+      renderActiveTab();
+    }
+  }
+}
+
+async function openUserRulesFile(): Promise<void> {
+  if (state.openingUserRules) {
+    return;
+  }
+  state.openingUserRules = true;
+  renderAjustes();
+  try {
+    const status = await invoke<UserRulesStatus>("open_user_rules_file");
+    state.userRulesStatus = status;
+    const toasts = getCopy(state.language).toasts;
+    if (status.error) {
+      showToast(toasts.rulesError(status.error));
+    } else {
+      showToast(toasts.rulesOpened);
+    }
+  } catch (err) {
+    showToast(getCopy(state.language).toasts.rulesError(String(err)));
+  } finally {
+    state.openingUserRules = false;
+    renderAjustes();
+  }
+}
+
+async function reloadUserRules(): Promise<void> {
+  if (state.reloadingUserRules) {
+    return;
+  }
+  state.reloadingUserRules = true;
+  renderAjustes();
+  try {
+    const status = await invoke<UserRulesStatus>("reload_user_rules");
+    state.userRulesStatus = status;
+    const toasts = getCopy(state.language).toasts;
+    if (status.error) {
+      showToast(toasts.rulesError(status.error));
+    } else {
+      showToast(toasts.rulesReloaded(status.customRuleCount));
+    }
+  } catch (err) {
+    showToast(getCopy(state.language).toasts.rulesError(String(err)));
+  } finally {
+    state.reloadingUserRules = false;
+    renderAjustes();
+  }
+}
+
+async function openLogsFolder(): Promise<void> {
+  if (state.openingLogs) {
+    return;
+  }
+  state.openingLogs = true;
+  renderAjustes();
+  try {
+    await invoke<void>("open_logs_folder");
+  } catch (err) {
+    showToast(getCopy(state.language).toasts.logsOpenError(String(err)));
+  } finally {
+    state.openingLogs = false;
+    renderAjustes();
+  }
+}
+
 async function saveMinMbPreference(minMb: number): Promise<void> {
   if (!state.aiConfig) {
     return;
@@ -2872,6 +3376,13 @@ function wireEvents(): void {
         }
         return;
       }
+      if (state.activeTab === "resumo" && state.uninstallerSubViewOpen) {
+        event.preventDefault();
+        if (!uninstallerPanel.handleSearchEscape()) {
+          exitUninstallerSubView();
+        }
+        return;
+      }
       if (state.activeTab === "ajustes" && state.devSubViewOpen) {
         event.preventDefault();
         exitDevSubView();
@@ -2890,10 +3401,21 @@ function wireEvents(): void {
         }
         return;
       }
+      if (key === "u") {
+        event.preventDefault();
+        if (!isMutating()) {
+          openUninstallerSubView();
+        }
+        return;
+      }
       if (key === "f") {
         event.preventDefault();
-        setActiveTab("itens");
-        focusItemsSearch();
+        if (state.activeTab === "resumo" && state.uninstallerSubViewOpen) {
+          uninstallerPanel.focusSearch();
+        } else {
+          setActiveTab("itens");
+          focusItemsSearch();
+        }
         return;
       }
       if (key === "1") {
@@ -2924,14 +3446,21 @@ async function init(): Promise<void> {
   state.loadingSnapshots = true;
   renderActiveTab();
 
-  const [versionResult, diskResult, configResult, snapshotResult, autostartResult] =
-    await Promise.allSettled([
-      invoke<string>("get_app_version"),
-      invoke<DiskHealth>("get_disk_health"),
-      invoke<AiConfig>("get_ai_config"),
-      invoke<SnapshotListResult>("list_apfs_snapshots"),
-      invoke<boolean>("get_autostart_enabled"),
-    ]);
+  const [
+    versionResult,
+    diskResult,
+    configResult,
+    snapshotResult,
+    autostartResult,
+    rulesResult,
+  ] = await Promise.allSettled([
+    invoke<string>("get_app_version"),
+    invoke<DiskHealth>("get_disk_health"),
+    invoke<AiConfig>("get_ai_config"),
+    invoke<SnapshotListResult>("list_apfs_snapshots"),
+    invoke<boolean>("get_autostart_enabled"),
+    invoke<UserRulesStatus>("get_user_rules_status"),
+  ]);
 
   if (versionResult.status === "fulfilled") {
     state.appVersion = versionResult.value;
@@ -2950,6 +3479,9 @@ async function init(): Promise<void> {
   }
   if (autostartResult.status === "fulfilled") {
     state.autostartEnabled = autostartResult.value;
+  }
+  if (rulesResult.status === "fulfilled") {
+    state.userRulesStatus = rulesResult.value;
   }
   state.snapshotsLoaded = true;
   state.loadingSnapshots = false;

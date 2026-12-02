@@ -4,6 +4,8 @@ export type AiProvider = "ollama" | "externalApi" | "disabled";
 
 export type AppLanguage = "pt-br" | "en" | "es";
 
+export type ScanProfile = "fast" | "full";
+
 export type StorageCategoryKey = "developer" | "orphan" | "browser" | "ai" | "apps" | "other";
 
 export interface DiskHealth {
@@ -82,6 +84,7 @@ export interface AiConfig {
   ignoredPaths: string[];
   lowDiskAlertEnabled: boolean;
   devToolsEnabled: boolean;
+  scanProfile: ScanProfile;
   devProjectRoots?: string[];
   devRootsInitialized?: boolean;
 }
@@ -273,4 +276,40 @@ export interface BrewCleanResult {
   action: BrewCleanAction;
   freedBytes: number;
   summary: string;
+}
+
+export interface AppLeftover {
+  id: string;
+  kind: string;
+  name: string;
+  path: string;
+  sizeBytes: number;
+  selectedByDefault: boolean;
+}
+
+export interface InstalledAppEntry {
+  id: string;
+  name: string;
+  bundleId: string | null;
+  version: string | null;
+  appPath: string;
+  appSizeBytes: number;
+  leftoversSizeBytes: number;
+  totalSizeBytes: number;
+  isRunning: boolean;
+  leftovers: AppLeftover[];
+}
+
+export interface UninstallResult {
+  appTrashed: boolean;
+  trashedPaths: string[];
+  freedBytes: number;
+  failed: TrashFailure[];
+}
+
+export interface UserRulesStatus {
+  path: string;
+  exists: boolean;
+  customRuleCount: number;
+  error: string | null;
 }

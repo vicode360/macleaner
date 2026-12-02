@@ -52,64 +52,38 @@ impl Drop for AtomicFlagGuard {
     }
 }
 
-fn decrement_suppress_hide(popover: &crate::PopoverState) {
-    let _ = popover
-        .suppress_hide
-        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.saturating_sub(1))
-        });
-}
-
 struct SuppressHideGuard {
     app: tauri::AppHandle,
-    acquired: bool,
 }
 
 impl SuppressHideGuard {
     fn acquire(app: &tauri::AppHandle) -> Self {
-        let acquired = if let Some(popover) = app.try_state::<crate::PopoverState>() {
+        if let Some(popover) = app.try_state::<crate::PopoverState>() {
             popover.suppress_hide.fetch_add(1, Ordering::AcqRel);
-            true
-        } else {
-            false
-        };
+        }
         let app_for_main = app.clone();
         let _ = app.run_on_main_thread(move || {
             if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
                 let _ = window.set_always_on_top(false);
             }
         });
-        Self {
-            app: app.clone(),
-            acquired,
-        }
+        Self { app: app.clone() }
     }
 }
 
 impl Drop for SuppressHideGuard {
     fn drop(&mut self) {
-        if !self.acquired {
-            return;
-        }
         let app_for_main = self.app.clone();
-        if self
-            .app
-            .run_on_main_thread(move || {
-                if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
-                    let _ = window.set_always_on_top(true);
-                    let _ = window.show();
-                    let _ = window.set_focus();
-                }
-                if let Some(popover) = app_for_main.try_state::<crate::PopoverState>() {
-                    decrement_suppress_hide(&popover);
-                }
-            })
-            .is_err()
-        {
-            if let Some(popover) = self.app.try_state::<crate::PopoverState>() {
-                decrement_suppress_hide(&popover);
+        let _ = self.app.run_on_main_thread(move || {
+            if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
+                let _ = window.set_always_on_top(true);
+                let _ = window.show();
+                let _ = window.set_focus();
             }
-        }
+            if let Some(popover) = app_for_main.try_state::<crate::PopoverState>() {
+                popover.suppress_hide.fetch_sub(1, Ordering::AcqRel);
+            }
+        });
     }
 }
 
@@ -121,13 +95,15 @@ fn current_effective_roots(state: &AppState) -> Vec<String> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         (cfg.dev_project_roots.clone(), cfg.dev_roots_initialized)
     };
-    effective_roots(&configured, initialized, &state.rules)
+    let rules = state.current_rules();
+    effective_roots(&configured, initialized, &rules)
 }
 
 fn update_dev_roots<F>(state: &AppState, mutate: F) -> Result<Vec<String>, AppError>
 where
     F: FnOnce(&mut Vec<String>),
 {
+    let rules = state.current_rules();
     let mut guard = state
         .ai_config
         .lock()
@@ -135,7 +111,7 @@ where
     let mut roots = effective_roots(
         &guard.dev_project_roots,
         guard.dev_roots_initialized,
-        &state.rules,
+        &rules,
     );
     mutate(&mut roots);
     let mut next = guard.clone();
@@ -208,11 +184,14 @@ fn reconcile_size_maps(
     }
 }
 
-fn reconcile_removed_paths(state: &AppState, removed_paths: &[String], fallback_freed_bytes: u64) {
+pub(crate) fn reconcile_removed_paths(
+    state: &AppState,
+    removed_paths: &[String],
+    fallback_freed_bytes: u64,
+) {
     if removed_paths.is_empty() {
         return;
     }
-    state.scan_epoch.fetch_add(1, Ordering::AcqRel);
     let mut last_sizes = state
         .last_sizes
         .lock()
@@ -260,7 +239,7 @@ pub async fn pick_dev_root_folder(
         .into_path()
         .map_err(|err| AppError::DevTools(err.to_string()))?;
 
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let canonical =
         tauri::async_runtime::spawn_blocking(move || validate_dev_root(&raw_path, &rules))
             .await
@@ -284,7 +263,7 @@ pub async fn add_dev_project_root(
     path: String,
     state: State<'_, AppState>,
 ) -> Result<Vec<String>, AppError> {
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let candidate = PathBuf::from(path.trim());
     let canonical =
         tauri::async_runtime::spawn_blocking(move || validate_dev_root(&candidate, &rules))
@@ -326,7 +305,7 @@ pub async fn scan_dev_projects(state: State<'_, AppState>) -> Result<DevProjects
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .ignored_paths
         .clone();
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
 
     let report = tauri::async_runtime::spawn_blocking(move || {
         run_dev_projects_scan(&roots, &ignored_paths, &rules)
@@ -356,7 +335,7 @@ pub async fn trash_dev_project_artifacts(
     state: State<'_, AppState>,
 ) -> Result<DevTrashResult, AppError> {
     let roots = current_effective_roots(&state);
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let known_sizes = state
         .dev_last_sizes
         .lock()
@@ -412,7 +391,7 @@ pub async fn trash_xcode_items(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<XcodeActionResult, AppError> {
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let known_sizes = state
         .dev_last_sizes
         .lock()
@@ -540,7 +519,7 @@ pub async fn trash_dev_toolchain_cache(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let known_size = state
         .dev_last_sizes
         .lock()
@@ -640,17 +619,36 @@ mod tests {
     }
 
     #[test]
-    fn decrement_suppress_hide_saturates_without_underflow() {
-        let popover = crate::PopoverState::default();
-        popover.suppress_hide.store(2, Ordering::Release);
+    fn reconcile_removed_paths_recovers_from_poisoned_locks() {
+        let state = Arc::new(AppState::new(None).expect("init app state"));
+        {
+            let mut sizes = state
+                .last_sizes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sizes.insert(
+                "/Users/dev/Library/Caches/com.vendor.app".to_string(),
+                2_000_000,
+            );
+        }
 
-        decrement_suppress_hide(&popover);
-        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 1);
+        let poisoned_state = Arc::clone(&state);
+        let _ = std::thread::spawn(move || {
+            let _guard = poisoned_state.dev_last_sizes.lock().expect("acquire");
+            panic!("intentional poison for test");
+        })
+        .join();
 
-        decrement_suppress_hide(&popover);
-        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 0);
+        reconcile_removed_paths(
+            &state,
+            &["/Users/dev/Library/Caches/com.vendor.app".to_string()],
+            2_000_000,
+        );
 
-        decrement_suppress_hide(&popover);
-        assert_eq!(popover.suppress_hide.load(Ordering::Acquire), 0);
+        let sizes = state
+            .last_sizes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!sizes.contains_key("/Users/dev/Library/Caches/com.vendor.app"));
     }
 }

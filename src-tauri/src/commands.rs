@@ -5,11 +5,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
-use tauri::State;
+use tauri::{Manager, State};
 use tauri_plugin_autostart::ManagerExt;
 use tauri_plugin_updater::UpdaterExt;
 use thiserror::Error;
@@ -20,17 +20,22 @@ use crate::ai::{
     AiSubfolderEvidence, AppLanguage, BatchAiItem,
 };
 use crate::rules::{
-    classify_subpath, classify_subpath_localized, normalize_path, path_starts_with_platform,
-    paths_equal_platform, RiskLevel, RuleEngine, RuleError,
+    classify_subpath, classify_subpath_localized, normalize_path, paths_equal_platform,
+    sanitize_home_in_message, RiskLevel, RuleEngine, RuleError, UserRulesStatus,
+    USER_RULES_TEMPLATE,
 };
 use crate::scanner::{
     compute_cleanable_bytes, move_items_to_trash, orphan_reason, read_disk_health,
-    sanitize_relative_path, scan_with_engine_localized, summarize_raw, summarize_unknown_subitems,
+    sanitize_relative_path, scan_with_engine_profile, summarize_raw, summarize_unknown_subitems,
     unknown_subitem_reason, validate_cleanable_target, DiskHealth, ScanEvent, ScanItem,
     ScanSummary, TrashResult,
 };
 use crate::snapshots::{
     delete_local_snapshots, list_local_snapshots, SnapshotDeleteResult, SnapshotListResult,
+};
+use crate::uninstaller::{
+    list_installed_apps as run_list_installed_apps, uninstall_app as run_uninstall_app,
+    validate_uninstaller_reveal_target, InstalledAppEntry, UninstallResult,
 };
 
 const MAX_AI_BATCH_ITEMS: usize = 8;
@@ -128,7 +133,9 @@ impl Drop for ScanGuard {
 }
 
 pub struct AppState {
-    pub(crate) rules: Arc<RuleEngine>,
+    pub(crate) rules: RwLock<Arc<RuleEngine>>,
+    pub(crate) user_rules_path: Option<PathBuf>,
+    pub(crate) user_rules_status: Mutex<UserRulesStatus>,
     pub(crate) ai_client: AiClient,
     pub(crate) ai_config: Mutex<AiConfig>,
     pub(crate) config_path: Option<PathBuf>,
@@ -150,7 +157,24 @@ impl AppState {
     /// # Errors
     /// Returns [`AppError`] if home directory resolution, rule parsing, or HTTP client setup fails.
     pub fn new(config_path: Option<PathBuf>) -> Result<Self, AppError> {
-        let rules = Arc::new(RuleEngine::load_default()?);
+        let user_rules_path = config_path
+            .as_deref()
+            .and_then(Path::parent)
+            .map(|dir| dir.join("user_rules.toml"));
+        let (rules_engine, user_rules_status) =
+            RuleEngine::load_with_user_rules(user_rules_path.as_deref())?;
+        if let Some(ref err) = user_rules_status.error {
+            let sanitized = sanitize_home_in_message(err, rules_engine.home_dir(), None);
+            log::warn!(
+                "Failed to parse user_rules.toml; falling back to built-in rules: {sanitized}"
+            );
+        } else if user_rules_status.custom_rule_count > 0 {
+            log::info!(
+                "Loaded {} custom rules from user_rules.toml",
+                user_rules_status.custom_rule_count
+            );
+        }
+        let rules = RwLock::new(Arc::new(rules_engine));
         let ai_client = AiClient::new().map_err(|err| AppError::HttpInit(err.to_string()))?;
         let initial_config = config_path
             .as_deref()
@@ -167,6 +191,8 @@ impl AppState {
 
         Ok(Self {
             rules,
+            user_rules_path,
+            user_rules_status: Mutex::new(user_rules_status),
             ai_client,
             ai_config: Mutex::new(initial_config),
             config_path,
@@ -181,6 +207,15 @@ impl AppState {
             folder_picker_open: Arc::new(AtomicBool::new(false)),
             low_disk_notified: AtomicBool::new(false),
         })
+    }
+
+    pub(crate) fn current_rules(&self) -> Arc<RuleEngine> {
+        Arc::clone(
+            &self
+                .rules
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
     }
 }
 
@@ -301,7 +336,7 @@ pub fn get_disk_health(app: tauri::AppHandle) -> DiskHealth {
 
 #[tauri::command]
 pub async fn reveal_in_finder(path: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let dev_roots = {
         let cfg = state
             .ai_config
@@ -322,6 +357,7 @@ pub async fn reveal_in_finder(path: String, state: State<'_, AppState>) -> Resul
             })
             .or_else(|| crate::xcode::validate_xcode_trash_target(candidate, &rules).ok())
             .or_else(|| crate::toolchains::validate_toolchain_cache_target(candidate, &rules).ok())
+            .or_else(|| validate_uninstaller_reveal_target(candidate, &rules).ok())
             .ok_or_else(|| {
                 AppError::InvalidRevealPath(
                     "Invalid path or outside the allowed scope to reveal in Finder.".to_string(),
@@ -390,13 +426,21 @@ pub async fn scan_system(
         .map(|raw| normalize_path(Path::new(raw)))
         .collect();
 
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
+    let profile = ai_config.scan_profile;
     let event_channel = on_event.clone();
 
     let mut raw = tauri::async_runtime::spawn_blocking(move || {
-        scan_with_engine_localized(&rules, &ignored_paths, threshold_mb, language, &|event| {
-            let _ = event_channel.send(event);
-        })
+        scan_with_engine_profile(
+            &rules,
+            &ignored_paths,
+            threshold_mb,
+            language,
+            profile,
+            &|event| {
+                let _ = event_channel.send(event);
+            },
+        )
     })
     .await
     .map_err(|err| AppError::TaskJoin(err.to_string()))?;
@@ -453,6 +497,15 @@ pub async fn scan_system(
 
     state.scan_epoch.fetch_add(1, Ordering::AcqRel);
     let summary = summarize_raw(raw, ai_available);
+    log::info!(
+        "Scan finished (profile={:?}, items={}, total_mb={}, dedup_hardlinks={}, skipped_perms={}, duration_ms={})",
+        profile,
+        summary.item_count,
+        summary.total_bytes / (1024 * 1024),
+        summary.deduplicated_hardlinks,
+        summary.skipped_permission_count,
+        summary.duration_ms
+    );
     let _ = on_event.send(ScanEvent::Finished {
         summary: summary.clone(),
     });
@@ -612,7 +665,8 @@ pub async fn refine_unknown_items_with_ai(
     }
 
     let effective_model = configured_model_key(&ai_config);
-    let home_dir = state.rules.home_dir();
+    let rules = state.current_rules();
+    let home_dir = rules.home_dir();
     let (keys, prepared) = prepare_batch_evidence(&targets, home_dir);
     let batch_items = build_batch_ai_items(&targets, &keys, &prepared, ai_config.language);
 
@@ -745,7 +799,27 @@ pub fn localize_scan_items(
         .ai_cache
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    localize_scan_items_with_state(items, language, &state.rules, &ai_config, &ai_cache)
+    let rules = state.current_rules();
+    localize_scan_items_with_state(items, language, &rules, &ai_config, &ai_cache)
+}
+
+fn invalidate_ai_cache_paths(state: &AppState, removed_paths: &[String]) {
+    if removed_paths.is_empty() {
+        return;
+    }
+    let cache_snapshot = {
+        let mut cache = state
+            .ai_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for removed in removed_paths {
+            cache.remove_path(removed);
+        }
+        cache.clone()
+    };
+    if let Some(ref cache_path) = state.ai_cache_path {
+        let _ = cache_snapshot.save(cache_path);
+    }
 }
 
 #[tauri::command]
@@ -754,7 +828,7 @@ pub async fn trash_items(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<TrashResult, AppError> {
-    let rules = Arc::clone(&state.rules);
+    let rules = state.current_rules();
     let known_sizes = state
         .last_sizes
         .lock()
@@ -768,44 +842,271 @@ pub async fn trash_items(
     .map_err(|err| AppError::TaskJoin(err.to_string()))?;
 
     if !result.trashed_paths.is_empty() {
+        log::info!(
+            "Moved {} item(s) to Trash (freed_mb={}, failed={})",
+            result.trashed_paths.len(),
+            result.freed_bytes / (1024 * 1024),
+            result.failed_paths.len()
+        );
         state.scan_epoch.fetch_add(1, Ordering::AcqRel);
-        {
-            let mut sizes = state
-                .last_sizes
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for removed in &result.trashed_paths {
-                let removed_bytes = sizes.remove(removed).unwrap_or(0);
-                if removed_bytes > 0 {
-                    let removed_path = Path::new(removed);
-                    for (existing, bytes) in sizes.iter_mut() {
-                        let existing_path = Path::new(existing);
-                        if path_starts_with_platform(removed_path, existing_path)
-                            && !paths_equal_platform(removed_path, existing_path)
-                        {
-                            *bytes = bytes.saturating_sub(removed_bytes);
-                        }
-                    }
-                }
-            }
-        }
-        let cache_snapshot = {
-            let mut cache = state
-                .ai_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            for removed in &result.trashed_paths {
-                cache.remove_path(removed);
-            }
-            cache.clone()
-        };
-        if let Some(ref cache_path) = state.ai_cache_path {
-            let _ = cache_snapshot.save(cache_path);
-        }
+        crate::dev_commands::reconcile_removed_paths(
+            &state,
+            &result.trashed_paths,
+            result.freed_bytes,
+        );
+        invalidate_ai_cache_paths(&state, &result.trashed_paths);
         crate::sync_tray_disk_status(&app);
     }
 
     Ok(result)
+}
+
+#[tauri::command]
+pub async fn list_installed_apps(
+    state: State<'_, AppState>,
+) -> Result<Vec<InstalledAppEntry>, AppError> {
+    let rules = state.current_rules();
+    let apps = tauri::async_runtime::spawn_blocking(move || run_list_installed_apps(&rules))
+        .await
+        .map_err(|err| AppError::TaskJoin(err.to_string()))?;
+    log::info!("Listed {} user-installed apps for uninstaller", apps.len());
+    Ok(apps)
+}
+
+#[tauri::command]
+pub async fn uninstall_app(
+    app_path: String,
+    leftover_paths: Vec<String>,
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+) -> Result<UninstallResult, AppError> {
+    let rules = state.current_rules();
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        run_uninstall_app(&app_path, &leftover_paths, &rules)
+    })
+    .await
+    .map_err(|err| AppError::TaskJoin(err.to_string()))?;
+
+    if !result.trashed_paths.is_empty() {
+        state.scan_epoch.fetch_add(1, Ordering::AcqRel);
+        crate::dev_commands::reconcile_removed_paths(
+            &state,
+            &result.trashed_paths,
+            result.freed_bytes,
+        );
+        invalidate_ai_cache_paths(&state, &result.trashed_paths);
+        crate::sync_tray_disk_status(&app);
+    }
+
+    log::info!(
+        "Uninstaller completed (app_trashed={}, trashed_count={}, freed_mb={}, failed={})",
+        result.app_trashed,
+        result.trashed_paths.len(),
+        result.freed_bytes / (1024 * 1024),
+        result.failed.len()
+    );
+    Ok(result)
+}
+
+#[tauri::command]
+pub fn get_user_rules_status(state: State<'_, AppState>) -> UserRulesStatus {
+    state
+        .user_rules_status
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn ensure_real_dir(dir: &Path) -> Result<(), AppError> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(AppError::SettingsIo(
+                    "Directory path cannot be a symlink or non-directory.".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir).map_err(|e| AppError::SettingsIo(e.to_string()))?;
+            let meta =
+                fs::symlink_metadata(dir).map_err(|e| AppError::SettingsIo(e.to_string()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(AppError::SettingsIo(
+                    "Directory path cannot be a symlink or non-directory.".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) => Err(AppError::SettingsIo(err.to_string())),
+    }
+}
+
+fn ensure_user_rules_file(path: &Path) -> Result<(), AppError> {
+    if let Some(parent) = path.parent() {
+        ensure_real_dir(parent)?;
+    }
+
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(AppError::SettingsIo(
+                    "Custom rules path must be a regular non-symlink file.".to_string(),
+                ));
+            }
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            use std::io::Write;
+            match fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut file) => file
+                    .write_all(USER_RULES_TEMPLATE.as_bytes())
+                    .map_err(|e| AppError::SettingsIo(e.to_string())),
+                Err(create_err) if create_err.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(path)
+                        .map_err(|e| AppError::SettingsIo(e.to_string()))?;
+                    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                        return Err(AppError::SettingsIo(
+                            "Custom rules path must be a regular non-symlink file.".to_string(),
+                        ));
+                    }
+                    Ok(())
+                }
+                Err(create_err) => Err(AppError::SettingsIo(create_err.to_string())),
+            }
+        }
+        Err(err) => Err(AppError::SettingsIo(err.to_string())),
+    }
+}
+
+#[tauri::command]
+pub async fn open_user_rules_file(state: State<'_, AppState>) -> Result<UserRulesStatus, AppError> {
+    let Some(rules_path) = state.user_rules_path.clone() else {
+        return Err(AppError::SettingsIo(
+            "Unable to resolve app config directory for user_rules.toml.".to_string(),
+        ));
+    };
+
+    let path_for_io = rules_path.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), AppError> {
+        ensure_user_rules_file(&path_for_io)?;
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&path_for_io)
+            .status()
+            .map_err(|err| AppError::RevealFailed(err.to_string()))?;
+        if !status.success() {
+            return Err(AppError::RevealFailed(format!(
+                "open exited with status {status}"
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| AppError::TaskJoin(err.to_string()))??;
+
+    reload_user_rules_inner(&state).await
+}
+
+async fn reload_user_rules_inner(state: &AppState) -> Result<UserRulesStatus, AppError> {
+    let user_rules_path = state.user_rules_path.clone();
+    let (engine, status) = tauri::async_runtime::spawn_blocking(move || {
+        RuleEngine::load_with_user_rules(user_rules_path.as_deref())
+    })
+    .await
+    .map_err(|err| AppError::TaskJoin(err.to_string()))??;
+
+    if let Some(ref err) = status.error {
+        let sanitized = sanitize_home_in_message(err, engine.home_dir(), None);
+        log::warn!("Reloaded user_rules.toml with parse error: {sanitized}");
+    } else {
+        log::info!(
+            "Reloaded user_rules.toml ({} custom rules)",
+            status.custom_rule_count
+        );
+    }
+    {
+        let mut rules_guard = state
+            .rules
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *rules_guard = Arc::new(engine);
+    }
+    {
+        let mut status_guard = state
+            .user_rules_status
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *status_guard = status.clone();
+    }
+    state.scan_epoch.fetch_add(1, Ordering::AcqRel);
+    Ok(status)
+}
+
+#[tauri::command]
+pub async fn reload_user_rules(state: State<'_, AppState>) -> Result<UserRulesStatus, AppError> {
+    reload_user_rules_inner(&state).await
+}
+
+fn resolve_logs_reveal_target(log_dir: &Path) -> Result<PathBuf, AppError> {
+    match fs::symlink_metadata(log_dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(AppError::RevealFailed(
+                    "Logs directory cannot be a symlink or non-directory.".to_string(),
+                ));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(log_dir).map_err(|e| AppError::RevealFailed(e.to_string()))?;
+            let meta =
+                fs::symlink_metadata(log_dir).map_err(|e| AppError::RevealFailed(e.to_string()))?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(AppError::RevealFailed(
+                    "Logs directory cannot be a symlink or non-directory.".to_string(),
+                ));
+            }
+        }
+        Err(err) => return Err(AppError::RevealFailed(err.to_string())),
+    }
+
+    let log_file = log_dir.join("macleaner.log");
+    let use_log_file = fs::symlink_metadata(&log_file)
+        .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.file_type().is_file());
+    if use_log_file {
+        Ok(log_file)
+    } else {
+        Ok(log_dir.to_path_buf())
+    }
+}
+
+#[tauri::command]
+pub async fn open_logs_folder(app: tauri::AppHandle) -> Result<(), AppError> {
+    let log_dir = app
+        .path()
+        .app_log_dir()
+        .map_err(|err| AppError::RevealFailed(err.to_string()))?;
+
+    tauri::async_runtime::spawn_blocking(move || -> Result<(), AppError> {
+        let target = resolve_logs_reveal_target(&log_dir)?;
+        let status = Command::new("/usr/bin/open")
+            .arg("-R")
+            .arg(&target)
+            .status()
+            .map_err(|err| AppError::RevealFailed(err.to_string()))?;
+        if !status.success() {
+            return Err(AppError::RevealFailed(format!(
+                "open exited with status {status}"
+            )));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|err| AppError::TaskJoin(err.to_string()))?
 }
 
 #[tauri::command]
@@ -1373,5 +1674,165 @@ mod tests {
             localized[2].reason,
             "Artefatos locais em cache do CustomAiApp."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_user_rules_file_creates_atomically_and_rejects_symlinks_and_dirs() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "macleaner_cmd_rules_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).expect("create temp base");
+
+        let rules_file = base.join("cfg/user_rules.toml");
+        ensure_user_rules_file(&rules_file).expect("creates template atomically");
+        let content = fs::read_to_string(&rules_file).expect("read template");
+        assert_eq!(content, USER_RULES_TEMPLATE);
+
+        // Existing regular file must not be overwritten
+        fs::write(&rules_file, "# custom\n").expect("overwrite with custom");
+        ensure_user_rules_file(&rules_file).expect("accepts existing regular file");
+        assert_eq!(
+            fs::read_to_string(&rules_file).expect("read custom"),
+            "# custom\n"
+        );
+
+        // Symlinked file must be rejected
+        let secret = base.join("secret.txt");
+        fs::write(&secret, "keep").expect("write secret");
+        let linked_rules = base.join("cfg/linked_rules.toml");
+        std::os::unix::fs::symlink(&secret, &linked_rules).expect("symlink rules");
+        assert!(ensure_user_rules_file(&linked_rules).is_err());
+
+        // Directory at rules file path must be rejected
+        let dir_as_file = base.join("cfg/dir_rules.toml");
+        fs::create_dir_all(&dir_as_file).expect("create dir at file path");
+        assert!(ensure_user_rules_file(&dir_as_file).is_err());
+
+        // Symlinked parent directory must be rejected
+        let outside_dir = base.join("outside_dir");
+        fs::create_dir_all(&outside_dir).expect("create outside dir");
+        let linked_parent = base.join("linked_cfg");
+        std::os::unix::fs::symlink(&outside_dir, &linked_parent).expect("symlink parent");
+        assert!(ensure_user_rules_file(&linked_parent.join("user_rules.toml")).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_logs_reveal_target_rejects_symlinks_and_falls_back_to_dir() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("macleaner_cmd_logs_{}_{nanos}", std::process::id()));
+        fs::create_dir_all(&base).expect("create temp base");
+
+        // Missing log dir is created and returned when macleaner.log does not exist
+        let logs_dir = base.join("logs");
+        let target = resolve_logs_reveal_target(&logs_dir).expect("creates missing log dir");
+        assert_eq!(target, logs_dir);
+
+        // Regular macleaner.log is selected
+        let log_file = logs_dir.join("macleaner.log");
+        fs::write(&log_file, "info\n").expect("write log file");
+        assert_eq!(
+            resolve_logs_reveal_target(&logs_dir).expect("selects regular log file"),
+            log_file
+        );
+
+        // Symlinked macleaner.log falls back to log_dir
+        fs::remove_file(&log_file).expect("remove regular log");
+        let outside_secret = base.join("secret.log");
+        fs::write(&outside_secret, "secret").expect("write secret");
+        std::os::unix::fs::symlink(&outside_secret, &log_file).expect("symlink log file");
+        assert_eq!(
+            resolve_logs_reveal_target(&logs_dir).expect("ignores symlinked log file"),
+            logs_dir
+        );
+
+        // Symlinked log_dir is rejected
+        let linked_logs_dir = base.join("linked_logs");
+        std::os::unix::fs::symlink(&logs_dir, &linked_logs_dir).expect("symlink log dir");
+        assert!(resolve_logs_reveal_target(&linked_logs_dir).is_err());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn invalidate_ai_cache_paths_evicts_and_persists_ai_cache_json() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!(
+            "macleaner_cmd_cache_{}_{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&base).expect("create temp base");
+
+        let config_path = base.join("settings.json");
+        let state = AppState::new(Some(config_path)).expect("init state");
+        let target_path = "/Users/tester/Library/Application Support/RemovedApp";
+        let kept_path = "/Users/tester/Library/Application Support/KeptApp";
+
+        {
+            let mut cache = state
+                .ai_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for path in [target_path, kept_path] {
+                cache.insert(
+                    AiCacheKey {
+                        folder_path: path,
+                        language: AppLanguage::En,
+                        provider: AiProvider::Ollama,
+                        model: "qwen3:8b",
+                        size_bytes: 1024,
+                        file_count: 2,
+                    },
+                    AiClassification {
+                        risk: RiskLevel::Medio,
+                        reason: "Test entry.".to_string(),
+                        subfolders: vec![],
+                    },
+                );
+            }
+        }
+
+        invalidate_ai_cache_paths(&state, &[target_path.to_string()]);
+
+        let cache_file = base.join("ai_cache.json");
+        assert!(cache_file.exists(), "ai_cache.json should be persisted");
+        let reloaded = AiClassificationCache::load(&cache_file);
+        assert!(reloaded
+            .get(AiCacheKey {
+                folder_path: target_path,
+                language: AppLanguage::En,
+                provider: AiProvider::Ollama,
+                model: "qwen3:8b",
+                size_bytes: 1024,
+                file_count: 2,
+            })
+            .is_none());
+        assert!(reloaded
+            .get(AiCacheKey {
+                folder_path: kept_path,
+                language: AppLanguage::En,
+                provider: AiProvider::Ollama,
+                model: "qwen3:8b",
+                size_bytes: 1024,
+                file_count: 2,
+            })
+            .is_some());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

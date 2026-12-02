@@ -47,6 +47,10 @@ export interface CopyBundle {
     safeLabel: (size: string) => string;
     largestCulprits: string;
     viewAll: string;
+    uninstallerTitle: string;
+    uninstallerSubtitle: string;
+    backToSummary: string;
+    profileBadgeHint: (profile: string) => string;
   };
   storage: {
     title: string;
@@ -145,6 +149,22 @@ export interface CopyBundle {
     detecting: string;
     saveSettings: string;
     saving: string;
+    scanProfileLabel: string;
+    scanProfileHint: string;
+    scanProfileAria: string;
+    profileFast: string;
+    profileFull: string;
+    rulesLogsAccordionTitle: string;
+    rulesBadgeCount: (count: number) => string;
+    rulesBadgeError: string;
+    customRulesTitle: string;
+    customRulesCount: (count: number) => string;
+    customRulesOpen: string;
+    customRulesReload: string;
+    customRulesReloading: string;
+    diagnosticLogsTitle: string;
+    diagnosticLogsHint: string;
+    openLogs: string;
   };
   toasts: {
     diskError: (err: string) => string;
@@ -173,6 +193,11 @@ export interface CopyBundle {
     settingsSaveError: (err: string) => string;
     modelsDetected: (list: string) => string;
     noModelsFound: string;
+    rulesOpened: string;
+    rulesReloaded: (count: number) => string;
+    rulesError: (err: string) => string;
+    logsOpenError: (err: string) => string;
+    profileSwitched: (profile: string) => string;
   };
   days: {
     today: string;
@@ -282,6 +307,44 @@ export interface CopyBundle {
       cacheTrashed: (name: string, size: string) => string;
     };
   };
+  uninstaller: {
+    title: string;
+    refreshAria: string;
+    loading: string;
+    loadError: (err: string) => string;
+    retry: string;
+    searchPlaceholder: string;
+    searchAria: string;
+    clearSearchAria: string;
+    sortAria: string;
+    sortLargest: string;
+    sortName: string;
+    summaryLine: (count: number, size: string) => string;
+    emptyTitle: string;
+    emptyDesc: string;
+    searchEmptyTitle: string;
+    searchEmptyDesc: string;
+    resetSearch: string;
+    runningBadge: string;
+    runningTooltip: string;
+    leftoversSummary: (count: number, size: string) => string;
+    appOnly: string;
+    appBundleBadge: string;
+    appBundleLockedAria: string;
+    leftoverToggleAria: (name: string) => string;
+    expandAppAria: (name: string, expanded: boolean) => string;
+    noLeftoversFound: string;
+    moveToTrashWithSize: (size: string) => string;
+    confirmUninstall: (name: string, leftoverCount: number, size: string, isRunning: boolean) => string;
+    uninstallSuccess: (name: string, size: string) => string;
+    uninstallPartial: (name: string, moved: number, failed: number) => string;
+    uninstallAppFailed: (name: string, reason: string) => string;
+    uninstallAppFailedWithLeftovers: (name: string, reason: string, movedLeftovers: number) => string;
+    uninstallUnknownFailure: string;
+    uninstallError: (err: string) => string;
+    dismissErrorAria: string;
+    kindLabels: Record<string, string>;
+  };
 }
 
 const BUNDLES: Record<AppLanguage, CopyBundle> = {
@@ -333,6 +396,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       safeLabel: (size) => `${size} seguros`,
       largestCulprits: "Maiores Vilões",
       viewAll: "Ver todos",
+      uninstallerTitle: "Desinstalador de Apps",
+      uninstallerSubtitle: "Remove apps + sobras em ~/Library",
+      backToSummary: "Resumo",
+      profileBadgeHint: (profile) => `Perfil de scan: ${profile} (clique para alternar)`,
     },
     storage: {
       title: "Distribuição de Espaço",
@@ -446,6 +513,27 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       detecting: "Detectando…",
       saveSettings: "Salvar Ajustes",
       saving: "Salvando…",
+      scanProfileLabel: "Perfil de scan",
+      scanProfileHint: "Rápido varre caches e alvos principais; Completo analisa pastas mais profundas da Library.",
+      scanProfileAria: "Perfil de scan",
+      profileFast: "Rápido",
+      profileFull: "Completo",
+      rulesLogsAccordionTitle: "Regras e Diagnósticos",
+      rulesBadgeCount: (count) => (count === 1 ? "1 regra" : `${count} regras`),
+      rulesBadgeError: "Erro",
+      customRulesTitle: "Regras Custom",
+      customRulesCount: (count) =>
+        count === 0
+          ? "Nenhuma regra custom carregada"
+          : count === 1
+            ? "1 regra custom ativa"
+            : `${count} regras custom ativas`,
+      customRulesOpen: "Abrir",
+      customRulesReload: "Recarregar",
+      customRulesReloading: "…",
+      diagnosticLogsTitle: "Logs de Diagnóstico",
+      diagnosticLogsHint: "Logs rotacionados · Zero telemetria",
+      openLogs: "Abrir Logs",
     },
     toasts: {
       diskError: (err) => `Erro ao ler disco: ${err}`,
@@ -476,6 +564,12 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       settingsSaveError: (err) => `Falha ao salvar ajustes: ${err}`,
       modelsDetected: (list) => `Modelos detectados: ${list}`,
       noModelsFound: "Nenhum modelo encontrado no Ollama",
+      rulesOpened: "user_rules.toml exibido no Finder.",
+      rulesReloaded: (count) =>
+        count === 1 ? "1 regra custom recarregada" : `${count} regras custom recarregadas`,
+      rulesError: (err) => `Erro nas regras custom: ${err}`,
+      logsOpenError: (err) => `Não foi possível abrir pasta de logs: ${err}`,
+      profileSwitched: (profile) => `Perfil de scan: ${profile}`,
     },
     days: {
       today: "hoje",
@@ -609,6 +703,73 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
           `"${name}" (${size}) movido para a Lixeira`,
       },
     },
+    uninstaller: {
+      title: "Desinstalador de Apps",
+      refreshAria: "Atualizar apps instalados",
+      loading: "Mapeando apps instalados e sobras…",
+      loadError: (err) => `Erro ao listar apps: ${err}`,
+      retry: "Tentar novamente",
+      searchPlaceholder: "Buscar apps…",
+      searchAria: "Buscar apps instalados",
+      clearSearchAria: "Limpar busca",
+      sortAria: "Ordenar apps",
+      sortLargest: "Maiores",
+      sortName: "Nome",
+      summaryLine: (count, size) =>
+        count === 1 ? `1 app · ${size}` : `${formatInt(count, "pt-br")} apps · ${size}`,
+      emptyTitle: "Nenhum app encontrado",
+      emptyDesc: "Nenhum app removível encontrado em /Applications ou ~/Applications.",
+      searchEmptyTitle: "Nenhum app correspondente",
+      searchEmptyDesc: "Tente outro nome de app ou bundle ID.",
+      resetSearch: "Limpar busca",
+      runningBadge: "Em execução",
+      runningTooltip: "Encerre este app antes de desinstalar para uma remoção limpa",
+      leftoversSummary: (count, size) =>
+        count === 1 ? `1 sobra · ${size}` : `${count} sobras · ${size}`,
+      appOnly: "Apenas o app",
+      appBundleBadge: "App",
+      appBundleLockedAria: "Pacote do aplicativo (sempre incluído)",
+      leftoverToggleAria: (name) => `Incluir ${name}`,
+      expandAppAria: (name, expanded) => (expanded ? `Recolher ${name}` : `Inspecionar ${name}`),
+      noLeftoversFound: "Nenhuma sobra em ~/Library encontrada para este app.",
+      moveToTrashWithSize: (size) => `Mover para Lixeira (${size})`,
+      confirmUninstall: (name, leftoverCount, size, isRunning) => {
+        const base =
+          leftoverCount > 0
+            ? `Mover "${name}" e ${leftoverCount} ${leftoverCount === 1 ? "sobra" : "sobras"} (${size}) para a Lixeira?`
+            : `Mover "${name}" (${size}) para a Lixeira?`;
+        return isRunning ? `${base} Atenção: o app está em execução — encerre-o antes.` : base;
+      },
+      uninstallSuccess: (name, size) => `"${name}" (${size}) movido para a Lixeira`,
+      uninstallPartial: (name, moved, failed) => {
+        const movedPart =
+          moved === 1 ? "1 item movido para a Lixeira" : `${moved} itens movidos para a Lixeira`;
+        const failedPart =
+          failed === 1
+            ? "1 falhou — pode exigir permissão"
+            : `${failed} falharam — pode exigir permissão`;
+        return `"${name}": ${movedPart} (${failedPart})`;
+      },
+      uninstallAppFailed: (name, reason) => `Não foi possível mover "${name}": ${reason}`,
+      uninstallAppFailedWithLeftovers: (name, reason, moved) =>
+        `Não foi possível mover "${name}": ${reason} (${moved === 1 ? "1 sobra movida" : `${moved} sobras movidas`})`,
+      uninstallUnknownFailure:
+        "Não foi possível mover o aplicativo para a Lixeira (pode exigir permissão de administrador).",
+      uninstallError: (err) => `Erro ao desinstalar: ${err}`,
+      dismissErrorAria: "Dispensar erro",
+      kindLabels: {
+        app_support: "App Support",
+        caches: "Cache",
+        preferences: "Preferências",
+        containers: "Containers",
+        group_containers: "Grupos",
+        logs: "Logs",
+        saved_state: "Estado Salvo",
+        launch_agents: "LaunchAgents",
+        http_storages: "HTTP Storage",
+        webkit: "WebKit",
+      },
+    },
   },
   en: {
     htmlLang: "en",
@@ -658,6 +819,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       safeLabel: (size) => `${size} safe`,
       largestCulprits: "Largest Culprits",
       viewAll: "View all",
+      uninstallerTitle: "App Uninstaller",
+      uninstallerSubtitle: "Uninstall apps + ~/Library leftovers",
+      backToSummary: "Summary",
+      profileBadgeHint: (profile) => `Scan profile: ${profile} (click to switch)`,
     },
     storage: {
       title: "Storage Breakdown",
@@ -771,6 +936,27 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       detecting: "Detecting…",
       saveSettings: "Save Settings",
       saving: "Saving…",
+      scanProfileLabel: "Scan profile",
+      scanProfileHint: "Fast scans caches & high-impact targets; Full also inspects deeper Library folders.",
+      scanProfileAria: "Scan profile",
+      profileFast: "Fast",
+      profileFull: "Full",
+      rulesLogsAccordionTitle: "Rules & Diagnostics",
+      rulesBadgeCount: (count) => `${count} custom`,
+      rulesBadgeError: "Error",
+      customRulesTitle: "Custom Rules",
+      customRulesCount: (count) =>
+        count === 0
+          ? "No custom rules loaded"
+          : count === 1
+            ? "1 custom rule active"
+            : `${count} custom rules active`,
+      customRulesOpen: "Open",
+      customRulesReload: "Reload",
+      customRulesReloading: "…",
+      diagnosticLogsTitle: "Diagnostic Logs",
+      diagnosticLogsHint: "Local rotated logs · Zero telemetry",
+      openLogs: "Open Logs",
     },
     toasts: {
       diskError: (err) => `Disk read error: ${err}`,
@@ -801,6 +987,12 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       settingsSaveError: (err) => `Failed to save settings: ${err}`,
       modelsDetected: (list) => `Detected models: ${list}`,
       noModelsFound: "No models installed in Ollama",
+      rulesOpened: "Revealed user_rules.toml in Finder.",
+      rulesReloaded: (count) =>
+        count === 1 ? "Reloaded 1 custom rule" : `Reloaded ${count} custom rules`,
+      rulesError: (err) => `Custom rules error: ${err}`,
+      logsOpenError: (err) => `Could not open logs folder: ${err}`,
+      profileSwitched: (profile) => `Scan profile: ${profile}`,
     },
     days: {
       today: "today",
@@ -934,6 +1126,69 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
           `"${name}" (${size}) moved to Trash`,
       },
     },
+    uninstaller: {
+      title: "App Uninstaller",
+      refreshAria: "Refresh installed apps",
+      loading: "Scanning installed apps & leftovers…",
+      loadError: (err) => `Failed to list apps: ${err}`,
+      retry: "Retry",
+      searchPlaceholder: "Search apps…",
+      searchAria: "Search installed apps",
+      clearSearchAria: "Clear search",
+      sortAria: "Sort apps",
+      sortLargest: "Largest",
+      sortName: "Name",
+      summaryLine: (count, size) =>
+        count === 1 ? `1 app · ${size}` : `${formatInt(count, "en")} apps · ${size}`,
+      emptyTitle: "No apps found",
+      emptyDesc: "No removable apps were found in /Applications or ~/Applications.",
+      searchEmptyTitle: "No matching apps",
+      searchEmptyDesc: "Try another app name or bundle ID.",
+      resetSearch: "Clear search",
+      runningBadge: "Running",
+      runningTooltip: "Quit this app before uninstalling for a clean removal",
+      leftoversSummary: (count, size) =>
+        count === 1 ? `1 leftover · ${size}` : `${count} leftovers · ${size}`,
+      appOnly: "App only",
+      appBundleBadge: "App",
+      appBundleLockedAria: "Application bundle (always included)",
+      leftoverToggleAria: (name) => `Include ${name}`,
+      expandAppAria: (name, expanded) => (expanded ? `Collapse ${name}` : `Inspect ${name}`),
+      noLeftoversFound: "No ~/Library leftovers traced for this app.",
+      moveToTrashWithSize: (size) => `Move to Trash (${size})`,
+      confirmUninstall: (name, leftoverCount, size, isRunning) => {
+        const base =
+          leftoverCount > 0
+            ? `Move "${name}" and ${leftoverCount} leftover${leftoverCount === 1 ? "" : "s"} (${size}) to Trash?`
+            : `Move "${name}" (${size}) to Trash?`;
+        return isRunning ? `${base} Warning: this app is running — quit it first.` : base;
+      },
+      uninstallSuccess: (name, size) => `"${name}" (${size}) moved to Trash`,
+      uninstallPartial: (name, moved, failed) => {
+        const movedPart =
+          moved === 1 ? "1 item moved to Trash" : `${moved} items moved to Trash`;
+        return `"${name}": ${movedPart} (${failed} failed — may need admin permission)`;
+      },
+      uninstallAppFailed: (name, reason) => `Could not trash "${name}": ${reason}`,
+      uninstallAppFailedWithLeftovers: (name, reason, moved) =>
+        `Could not trash "${name}": ${reason} (${moved === 1 ? "1 leftover moved" : `${moved} leftovers moved`})`,
+      uninstallUnknownFailure:
+        "Could not move application bundle to Trash (may require admin permission).",
+      uninstallError: (err) => `Uninstall error: ${err}`,
+      dismissErrorAria: "Dismiss error",
+      kindLabels: {
+        app_support: "App Support",
+        caches: "Cache",
+        preferences: "Preferences",
+        containers: "Containers",
+        group_containers: "Groups",
+        logs: "Logs",
+        saved_state: "Saved State",
+        launch_agents: "LaunchAgents",
+        http_storages: "HTTP Storage",
+        webkit: "WebKit",
+      },
+    },
   },
   es: {
     htmlLang: "es",
@@ -983,6 +1238,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       safeLabel: (size) => `${size} seguros`,
       largestCulprits: "Mayores Ocupantes",
       viewAll: "Ver todos",
+      uninstallerTitle: "Desinstalador de Apps",
+      uninstallerSubtitle: "Desinstala apps + restos en ~/Library",
+      backToSummary: "Resumen",
+      profileBadgeHint: (profile) => `Perfil de escaneo: ${profile} (clic para cambiar)`,
     },
     storage: {
       title: "Desglose de Espacio",
@@ -1096,6 +1355,27 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       detecting: "Detectando…",
       saveSettings: "Guardar Ajustes",
       saving: "Guardando…",
+      scanProfileLabel: "Perfil de escaneo",
+      scanProfileHint: "Rápido analiza cachés y objetivos clave; Completo inspecciona carpetas más profundas de Library.",
+      scanProfileAria: "Perfil de escaneo",
+      profileFast: "Rápido",
+      profileFull: "Completo",
+      rulesLogsAccordionTitle: "Reglas y Diagnósticos",
+      rulesBadgeCount: (count) => (count === 1 ? "1 regla" : `${count} reglas`),
+      rulesBadgeError: "Error",
+      customRulesTitle: "Reglas Personalizadas",
+      customRulesCount: (count) =>
+        count === 0
+          ? "Sin reglas personalizadas cargadas"
+          : count === 1
+            ? "1 regla personalizada activa"
+            : `${count} reglas personalizadas activas`,
+      customRulesOpen: "Abrir",
+      customRulesReload: "Recargar",
+      customRulesReloading: "…",
+      diagnosticLogsTitle: "Logs de Diagnóstico",
+      diagnosticLogsHint: "Logs locales rotados · Cero telemetría",
+      openLogs: "Abrir Logs",
     },
     toasts: {
       diskError: (err) => `Error al leer disco: ${err}`,
@@ -1126,6 +1406,12 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       settingsSaveError: (err) => `Error al guardar ajustes: ${err}`,
       modelsDetected: (list) => `Modelos detectados: ${list}`,
       noModelsFound: "No se encontraron modelos en Ollama",
+      rulesOpened: "user_rules.toml mostrado en Finder.",
+      rulesReloaded: (count) =>
+        count === 1 ? "1 regla personalizada recargada" : `${count} reglas personalizadas recargadas`,
+      rulesError: (err) => `Error en reglas personalizadas: ${err}`,
+      logsOpenError: (err) => `No se pudo abrir la carpeta de logs: ${err}`,
+      profileSwitched: (profile) => `Perfil de escaneo: ${profile}`,
     },
     days: {
       today: "hoy",
@@ -1257,6 +1543,75 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         brewError: (err) => `Error en Homebrew: ${err}`,
         cacheTrashed: (name, size) =>
           `"${name}" (${size}) movida a la Papelera`,
+      },
+    },
+    uninstaller: {
+      title: "Desinstalador de Apps",
+      refreshAria: "Actualizar apps instaladas",
+      loading: "Escaneando apps instaladas y restos…",
+      loadError: (err) => `Error al listar apps: ${err}`,
+      retry: "Reintentar",
+      searchPlaceholder: "Buscar apps…",
+      searchAria: "Buscar apps instaladas",
+      clearSearchAria: "Limpiar búsqueda",
+      sortAria: "Ordenar apps",
+      sortLargest: "Más grandes",
+      sortName: "Nombre",
+      summaryLine: (count, size) =>
+        count === 1 ? `1 app · ${size}` : `${formatInt(count, "es")} apps · ${size}`,
+      emptyTitle: "Sin apps encontradas",
+      emptyDesc: "No se encontraron apps removibles en /Applications o ~/Applications.",
+      searchEmptyTitle: "Sin apps coincidentes",
+      searchEmptyDesc: "Prueba otro nombre de app o bundle ID.",
+      resetSearch: "Limpiar búsqueda",
+      runningBadge: "En ejecución",
+      runningTooltip: "Cierra esta app antes de desinstalar para una eliminación limpia",
+      leftoversSummary: (count, size) =>
+        count === 1 ? `1 resto · ${size}` : `${count} restos · ${size}`,
+      appOnly: "Solo la app",
+      appBundleBadge: "App",
+      appBundleLockedAria: "Paquete de la app (siempre incluido)",
+      leftoverToggleAria: (name) => `Incluir ${name}`,
+      expandAppAria: (name, expanded) => (expanded ? `Contraer ${name}` : `Inspeccionar ${name}`),
+      noLeftoversFound: "No se hallaron restos en ~/Library para esta app.",
+      moveToTrashWithSize: (size) => `Mover a la Papelera (${size})`,
+      confirmUninstall: (name, leftoverCount, size, isRunning) => {
+        const base =
+          leftoverCount > 0
+            ? `¿Mover "${name}" y ${leftoverCount} ${leftoverCount === 1 ? "resto" : "restos"} (${size}) a la Papelera?`
+            : `¿Mover "${name}" (${size}) a la Papelera?`;
+        return isRunning ? `${base} Aviso: esta app está en ejecución — ciérrala primero.` : base;
+      },
+      uninstallSuccess: (name, size) => `"${name}" (${size}) movida a la Papelera`,
+      uninstallPartial: (name, moved, failed) => {
+        const movedPart =
+          moved === 1
+            ? "1 elemento movido a la Papelera"
+            : `${moved} elementos movidos a la Papelera`;
+        const failedPart =
+          failed === 1
+            ? "1 falló — puede requerir permisos"
+            : `${failed} fallaron — puede requerir permisos`;
+        return `"${name}": ${movedPart} (${failedPart})`;
+      },
+      uninstallAppFailed: (name, reason) => `No se pudo mover "${name}": ${reason}`,
+      uninstallAppFailedWithLeftovers: (name, reason, moved) =>
+        `No se pudo mover "${name}": ${reason} (${moved === 1 ? "1 resto movido" : `${moved} restos movidos`})`,
+      uninstallUnknownFailure:
+        "No se pudo mover la aplicación a la Papelera (puede requerir permisos de administrador).",
+      uninstallError: (err) => `Error al desinstalar: ${err}`,
+      dismissErrorAria: "Descartar error",
+      kindLabels: {
+        app_support: "App Support",
+        caches: "Caché",
+        preferences: "Preferencias",
+        containers: "Containers",
+        group_containers: "Grupos",
+        logs: "Logs",
+        saved_state: "Estado Guardado",
+        launch_agents: "LaunchAgents",
+        http_storages: "HTTP Storage",
+        webkit: "WebKit",
       },
     },
   },

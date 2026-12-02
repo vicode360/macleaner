@@ -73,6 +73,14 @@ pub enum AiProvider {
     Disabled,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScanProfile {
+    Fast,
+    #[default]
+    Full,
+}
+
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiConfig {
@@ -96,6 +104,8 @@ pub struct AiConfig {
     pub dev_roots_initialized: bool,
     #[serde(default)]
     pub dev_tools_enabled: bool,
+    #[serde(default)]
+    pub scan_profile: ScanProfile,
 }
 
 fn default_low_disk_alert_enabled() -> bool {
@@ -124,6 +134,7 @@ impl fmt::Debug for AiConfig {
             .field("dev_project_roots", &self.dev_project_roots)
             .field("dev_roots_initialized", &self.dev_roots_initialized)
             .field("dev_tools_enabled", &self.dev_tools_enabled)
+            .field("scan_profile", &self.scan_profile)
             .finish()
     }
 }
@@ -145,6 +156,7 @@ impl Default for AiConfig {
             dev_project_roots: Vec::new(),
             dev_roots_initialized: false,
             dev_tools_enabled: false,
+            scan_profile: ScanProfile::Full,
         }
     }
 }
@@ -1554,9 +1566,12 @@ mod tests {
     #[test]
     fn legacy_config_deserializes_with_defaults_and_normalizes_ignored_paths() {
         assert_eq!(AppLanguage::default(), AppLanguage::En);
+        assert_eq!(ScanProfile::default(), ScanProfile::Full);
         let default_cfg = AiConfig::default();
         assert_eq!(default_cfg.language, AppLanguage::En);
         assert!(!default_cfg.dev_tools_enabled);
+        assert_eq!(default_cfg.scan_profile, ScanProfile::Full);
+        assert!(format!("{default_cfg:?}").contains("scan_profile: Full"));
 
         let legacy_json = r#"{
             "provider": "ollama",
@@ -1575,6 +1590,21 @@ mod tests {
         assert!(parsed.dev_project_roots.is_empty());
         assert!(!parsed.dev_roots_initialized);
         assert!(!parsed.dev_tools_enabled);
+        assert_eq!(parsed.scan_profile, ScanProfile::Full);
+
+        let fast_json = r#"{
+            "provider": "ollama",
+            "minMb": 25,
+            "ollamaEndpoint": "http://127.0.0.1:11434",
+            "ollamaModel": "auto",
+            "externalEndpoint": "https://api.openai.com/v1/chat/completions",
+            "externalModel": "gpt-4o-mini",
+            "externalApiKey": "",
+            "timeoutMs": 20000,
+            "scanProfile": "fast"
+        }"#;
+        let parsed_fast: AiConfig = serde_json::from_str(fast_json).expect("fast json parses");
+        assert_eq!(parsed_fast.scan_profile, ScanProfile::Fast);
 
         let normalized = normalize_ignored_paths(&[
             "  /Users/tester/Library/Caches/Steam/  ".to_string(),

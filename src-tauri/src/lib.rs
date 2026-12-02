@@ -9,6 +9,7 @@ mod rules;
 mod scanner;
 mod snapshots;
 mod toolchains;
+mod uninstaller;
 mod xcode;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -19,6 +20,7 @@ use tauri::menu::{MenuBuilder, MenuItemBuilder};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
+use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 use tauri_plugin_notification::NotificationExt;
 use tauri_plugin_positioner::{Position, WindowExt};
 
@@ -229,8 +231,23 @@ fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
 /// Starts the Tauri application configured as a macOS menu bar popover.
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[allow(unused_mut)]
+    let mut log_targets = vec![Target::new(TargetKind::LogDir {
+        file_name: Some("macleaner".to_string()),
+    })];
+    #[cfg(debug_assertions)]
+    log_targets.push(Target::new(TargetKind::Stdout));
+
     tauri::Builder::default()
         .manage(PopoverState::default())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                .targets(log_targets)
+                .level(log::LevelFilter::Info)
+                .max_file_size(1_000_000)
+                .rotation_strategy(RotationStrategy::KeepSome(5))
+                .build(),
+        )
         .plugin(tauri_plugin_positioner::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_http::init())
@@ -265,6 +282,7 @@ pub fn run() {
                 .map(|dir| dir.join("settings.json"));
             let app_state = commands::AppState::new(config_path)
                 .map_err(|err| Box::new(err) as Box<dyn std::error::Error>)?;
+            log::info!("Macleaner v{} initialized", env!("CARGO_PKG_VERSION"));
             app.manage(app_state);
 
             setup_tray(app)?;
@@ -305,6 +323,12 @@ pub fn run() {
             commands::refine_unknown_items_with_ai,
             commands::localize_scan_items,
             commands::trash_items,
+            commands::list_installed_apps,
+            commands::uninstall_app,
+            commands::get_user_rules_status,
+            commands::open_user_rules_file,
+            commands::reload_user_rules,
+            commands::open_logs_folder,
             commands::check_ai_status,
             commands::list_ollama_models,
             commands::get_ai_config,

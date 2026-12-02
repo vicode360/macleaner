@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sysinfo::Disks;
 
-use crate::ai::AppLanguage;
+use crate::ai::{AppLanguage, ScanProfile};
 use crate::orphans::InstalledAppsIndex;
 use crate::rules::{
     classify_subpath_localized, has_unsafe_raw_path_syntax, normalize_path,
@@ -32,6 +32,8 @@ const SCAN_ROOT_SUFFIXES: &[&str] = &[
     ".cache",
 ];
 
+const FAST_SCAN_ROOT_SUFFIXES: &[&str] = &["Library/Caches", ".cache"];
+
 const DIRECT_TARGET_SUFFIXES: &[&str] = &[
     ".cargo/registry",
     ".npm",
@@ -42,6 +44,15 @@ const DIRECT_TARGET_SUFFIXES: &[&str] = &[
     "Library/pnpm/store",
     "Library/Logs",
     "Library/Containers/com.docker.docker",
+];
+
+const FAST_DIRECT_TARGET_SUFFIXES: &[&str] = &[
+    "Library/Logs",
+    ".npm",
+    "Library/pnpm/store",
+    ".cargo/registry",
+    ".gradle/caches",
+    ".m2/repository",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -412,18 +423,36 @@ pub(crate) fn read_disk_health() -> DiskHealth {
     }
 }
 
-pub(crate) fn default_scan_roots(home_dir: &Path) -> Vec<PathBuf> {
-    SCAN_ROOT_SUFFIXES
+pub(crate) fn scan_roots_for_profile(home_dir: &Path, profile: ScanProfile) -> Vec<PathBuf> {
+    let suffixes = match profile {
+        ScanProfile::Fast => FAST_SCAN_ROOT_SUFFIXES,
+        ScanProfile::Full => SCAN_ROOT_SUFFIXES,
+    };
+    suffixes
         .iter()
         .map(|suffix| normalize_path(&home_dir.join(suffix)))
         .collect()
 }
 
-pub(crate) fn default_direct_targets(home_dir: &Path) -> Vec<PathBuf> {
-    DIRECT_TARGET_SUFFIXES
+pub(crate) fn direct_targets_for_profile(home_dir: &Path, profile: ScanProfile) -> Vec<PathBuf> {
+    let suffixes = match profile {
+        ScanProfile::Fast => FAST_DIRECT_TARGET_SUFFIXES,
+        ScanProfile::Full => DIRECT_TARGET_SUFFIXES,
+    };
+    suffixes
         .iter()
         .map(|suffix| normalize_path(&home_dir.join(suffix)))
         .collect()
+}
+
+#[cfg(test)]
+pub(crate) fn default_scan_roots(home_dir: &Path) -> Vec<PathBuf> {
+    scan_roots_for_profile(home_dir, ScanProfile::Full)
+}
+
+#[cfg(test)]
+pub(crate) fn default_direct_targets(home_dir: &Path) -> Vec<PathBuf> {
+    direct_targets_for_profile(home_dir, ScanProfile::Full)
 }
 
 fn is_ignored_path(candidate: &Path, ignored_paths: &[PathBuf]) -> bool {
@@ -451,6 +480,7 @@ pub(crate) fn scan_with_engine_and_ignored(
     scan_with_engine_localized(engine, ignored_paths, min_mb, AppLanguage::En, on_event)
 }
 
+#[cfg(test)]
 pub(crate) fn scan_with_engine_localized(
     engine: &RuleEngine,
     ignored_paths: &[PathBuf],
@@ -458,9 +488,30 @@ pub(crate) fn scan_with_engine_localized(
     language: AppLanguage,
     on_event: &(impl Fn(ScanEvent) + Sync),
 ) -> RawScanOutput {
-    let roots = default_scan_roots(engine.home_dir());
-    let direct_targets = default_direct_targets(engine.home_dir());
-    let orphans = InstalledAppsIndex::build_default();
+    scan_with_engine_profile(
+        engine,
+        ignored_paths,
+        min_mb,
+        language,
+        ScanProfile::Full,
+        on_event,
+    )
+}
+
+pub(crate) fn scan_with_engine_profile(
+    engine: &RuleEngine,
+    ignored_paths: &[PathBuf],
+    min_mb: u64,
+    language: AppLanguage,
+    profile: ScanProfile,
+    on_event: &(impl Fn(ScanEvent) + Sync),
+) -> RawScanOutput {
+    let roots = scan_roots_for_profile(engine.home_dir(), profile);
+    let direct_targets = direct_targets_for_profile(engine.home_dir(), profile);
+    let orphans = match profile {
+        ScanProfile::Fast => InstalledAppsIndex::default(),
+        ScanProfile::Full => InstalledAppsIndex::build_default(),
+    };
     scan_roots_and_direct_localized(
         engine,
         &roots,
@@ -468,28 +519,6 @@ pub(crate) fn scan_with_engine_localized(
         ignored_paths,
         min_mb,
         language,
-        &orphans,
-        on_event,
-    )
-}
-
-#[allow(dead_code)]
-pub(crate) fn scan_roots_and_direct(
-    engine: &RuleEngine,
-    roots: &[PathBuf],
-    direct_targets: &[PathBuf],
-    ignored_paths: &[PathBuf],
-    min_mb: u64,
-    on_event: &(impl Fn(ScanEvent) + Sync),
-) -> RawScanOutput {
-    let orphans = InstalledAppsIndex::build_default();
-    scan_roots_and_direct_localized(
-        engine,
-        roots,
-        direct_targets,
-        ignored_paths,
-        min_mb,
-        AppLanguage::En,
         &orphans,
         on_event,
     )
@@ -659,7 +688,6 @@ pub(crate) fn summarize_scan(
     }
 }
 
-#[allow(dead_code)]
 pub(crate) fn summarize_raw(raw: RawScanOutput, ai_available: bool) -> ScanSummary {
     let mut summary = summarize_scan(
         raw.items,
@@ -1959,5 +1987,65 @@ mod tests {
             support_item.reason,
             "Leftover data from an uninstalled app."
         );
+    }
+
+    #[test]
+    fn fast_profile_scans_caches_and_skips_application_support_and_developer() {
+        let root = unique_temp_dir("scan_profiles");
+        let brew = root.join("Library/Caches/Homebrew");
+        let logs = root.join("Library/Logs");
+        let cargo_reg = root.join(".cargo/registry");
+        let slack_cache = root.join("Library/Application Support/Slack/Cache");
+        let derived = root.join("Library/Developer/Xcode/DerivedData/MyApp");
+        let ollama = root.join(".ollama/models");
+
+        for dir in [&brew, &logs, &cargo_reg, &slack_cache, &derived, &ollama] {
+            fs::create_dir_all(dir).expect("create profile test dir");
+        }
+        fs::write(brew.join("pkg.tar"), vec![1_u8; 2 * 1024 * 1024]).expect("write brew");
+        fs::write(logs.join("app.log"), vec![1_u8; 2 * 1024 * 1024]).expect("write logs");
+        fs::write(cargo_reg.join("crate.crate"), vec![1_u8; 2 * 1024 * 1024]).expect("write cargo");
+        fs::write(slack_cache.join("img.bin"), vec![1_u8; 2 * 1024 * 1024]).expect("write slack");
+        fs::write(derived.join("build.o"), vec![1_u8; 2 * 1024 * 1024]).expect("write derived");
+        fs::write(ollama.join("model.gguf"), vec![1_u8; 2 * 1024 * 1024]).expect("write ollama");
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+
+        let fast_out =
+            scan_with_engine_profile(&engine, &[], 1, AppLanguage::En, ScanProfile::Fast, &|_| {});
+        let full_out =
+            scan_with_engine_profile(&engine, &[], 1, AppLanguage::En, ScanProfile::Full, &|_| {});
+        let _ = fs::remove_dir_all(&root);
+
+        let fast_ids: HashSet<&str> = fast_out
+            .items
+            .iter()
+            .filter_map(|item| item.rule_id.as_deref())
+            .collect();
+        assert!(fast_ids.contains("homebrew"));
+        assert!(fast_ids.contains("cargo-registry"));
+        assert!(fast_out
+            .items
+            .iter()
+            .any(|item| item.path.ends_with("/Library/Logs")));
+        assert!(!fast_ids.contains("slack-cache"));
+        assert!(!fast_ids.contains("xcode-derived-data"));
+        assert!(!fast_ids.contains("ollama-models"));
+
+        let full_ids: HashSet<&str> = full_out
+            .items
+            .iter()
+            .filter_map(|item| item.rule_id.as_deref())
+            .collect();
+        assert!(full_ids.contains("homebrew"));
+        assert!(full_ids.contains("cargo-registry"));
+        assert!(full_out
+            .items
+            .iter()
+            .any(|item| item.path.ends_with("/Library/Logs")));
+        assert!(full_ids.contains("slack-cache"));
+        assert!(full_ids.contains("xcode-derived-data"));
+        assert!(full_ids.contains("ollama-models"));
     }
 }
