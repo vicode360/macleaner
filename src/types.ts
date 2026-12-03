@@ -14,6 +14,8 @@ export interface DiskHealth {
   availableBytes: number;
   usedBytes: number;
   usedPercent: number;
+  purgeableBytes: number;
+  finderAvailableBytes: number;
 }
 
 export interface ScanSubItem {
@@ -298,7 +300,27 @@ export interface InstalledAppEntry {
   totalSizeBytes: number;
   isRunning: boolean;
   leftovers: AppLeftover[];
+  iconId: string;
+  sizesPending: boolean;
 }
+
+export interface LeftoverSizeUpdate {
+  id: string;
+  sizeBytes: number;
+}
+
+export interface AppSizeUpdate {
+  id: string;
+  appSizeBytes: number;
+  leftoversSizeBytes: number;
+  totalSizeBytes: number;
+  leftoverSizes: LeftoverSizeUpdate[];
+}
+
+export type UninstallerEvent =
+  | { event: "appsDiscovered"; data: { apps: InstalledAppEntry[] } }
+  | { event: "sizesUpdated"; data: { updates: AppSizeUpdate[] } }
+  | { event: "finished"; data: { totalApps: number } };
 
 export interface UninstallResult {
   appTrashed: boolean;

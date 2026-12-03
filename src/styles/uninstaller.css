@@ -1,0 +1,323 @@
+/* ==========================================================================
+   Smart App Uninstaller Subview — Native macOS Sequoia Inset Grouped List
+   ========================================================================== */
+
+.uninstaller-controls {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.uninstaller-list-host {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.uninstaller-list {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  background: var(--glass-surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 0.5px solid var(--glass-border);
+  border-radius: var(--r-group);
+  box-shadow: inset 0 0.5px 0 var(--glass-specular-top);
+}
+
+.uninstaller-row {
+  padding: 0;
+  gap: 0;
+}
+
+.uninstaller-row:hover {
+  background: transparent;
+}
+
+.uninstaller-row + .uninstaller-row::before {
+  left: calc(var(--row-px) + 28px + var(--row-gap));
+}
+
+.uninstaller-row-btn {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px var(--row-px);
+  border: 0;
+  background: transparent;
+  text-align: left;
+  transition: background-color var(--dur-fast) var(--ease-out);
+}
+
+.uninstaller-row-btn:hover {
+  background: var(--fill-quaternary);
+}
+
+.uninstaller-row-btn:active {
+  background: var(--fill-tertiary);
+}
+
+/* ── Native macOS App Icons (28×28 crisp rounded squircle) ───────────────── */
+.app-icon-slot {
+  display: inline-grid;
+  place-items: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--r-icon);
+  overflow: hidden;
+  flex-shrink: 0;
+  background: var(--well-bg);
+  box-shadow: inset 0 0 0 0.5px var(--group-edge);
+}
+
+.app-icon-slot img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  display: block;
+}
+
+.app-icon-slot.is-fallback {
+  background: linear-gradient(var(--tile-sheen), transparent), var(--tile-blue);
+  box-shadow: inset 0 0 0 0.5px var(--tile-edge);
+  color: var(--on-tile);
+}
+
+.app-icon-slot.is-fallback svg {
+  width: 15px;
+  height: 15px;
+}
+
+.uninstaller-row-header {
+  display: flex;
+  align-items: center;
+  gap: var(--row-gap);
+  width: 100%;
+  min-width: 0;
+}
+
+.uninstaller-row-content {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.uninstaller-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.uninstaller-chevron {
+  display: inline-flex;
+  color: var(--label-tertiary);
+  flex-shrink: 0;
+}
+
+.uninstaller-version-pill {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  padding: 0 5px;
+  line-height: 15px;
+  border-radius: var(--r-xs);
+  background: var(--well-bg);
+  color: var(--label-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+  max-width: 68px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.uninstaller-running-pill {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-capsule);
+  background: var(--orange-soft);
+  color: var(--orange-text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── 2-Phase Progressive Size Streaming Shimmer Pill ─────────────────────── */
+.uninstaller-size-pending {
+  position: relative;
+  display: inline-block;
+  min-width: 46px;
+  height: 14px;
+  border-radius: var(--r-capsule);
+  background: var(--skeleton-base);
+  overflow: hidden;
+  vertical-align: middle;
+  flex-shrink: 0;
+}
+
+.uninstaller-size-pending::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    90deg,
+    transparent 0%,
+    var(--skeleton-shine) 50%,
+    transparent 100%
+  );
+  transform: translateX(-100%);
+  animation: skeleton-shimmer 1.35s var(--ease-out) infinite;
+}
+
+.uninstaller-meta-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  min-width: 0;
+}
+
+.uninstaller-bundle-id {
+  font-size: var(--text-caption);
+  color: var(--label-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.uninstaller-leftover-meta {
+  font-size: var(--text-caption);
+  color: var(--label-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+/* ── Expanded Leftovers Details ──────────────────────────────────────────── */
+.uninstaller-details {
+  padding: 8px var(--row-px) 10px;
+  border-top: 0.5px solid var(--separator);
+  background: var(--well-bg);
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.uninstaller-entry-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: var(--r-control);
+  background: var(--group-bg);
+  box-shadow: inset 0 0 0 0.5px var(--group-edge);
+  min-width: 0;
+}
+
+.uninstaller-entry-label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.uninstaller-checkbox {
+  width: 14px;
+  height: 14px;
+  accent-color: var(--accent);
+  flex-shrink: 0;
+}
+
+.uninstaller-checkbox:disabled {
+  opacity: 0.65;
+}
+
+.uninstaller-kind-badge {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  background: var(--well-bg);
+  color: var(--label-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.uninstaller-kind-badge.is-app {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.uninstaller-entry-name {
+  font-size: var(--text-footnote);
+  font-weight: 500;
+  color: var(--label);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.uninstaller-entry-right {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex-shrink: 0;
+}
+
+.uninstaller-entry-size {
+  font-size: var(--text-caption);
+  font-weight: 600;
+  color: var(--label-secondary);
+  white-space: nowrap;
+}
+
+.uninstaller-empty-leftovers {
+  padding: 2px var(--sp-1);
+  font-size: var(--text-footnote);
+}
+
+.uninstaller-row-error {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px var(--sp-2);
+  border-radius: var(--r-control);
+  background: var(--red-soft);
+  color: var(--red-text);
+}
+
+.uninstaller-row-error-text {
+  flex: 1;
+  min-width: 0;
+  line-height: 1.38;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.uninstaller-error-dismiss {
+  width: 20px;
+  height: 20px;
+  flex-shrink: 0;
+}
+
+.uninstaller-card-footer {
+  display: flex;
+  justify-content: flex-end;
+  padding-top: 3px;
+}

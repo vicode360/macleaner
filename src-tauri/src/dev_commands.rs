@@ -2,13 +2,13 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 
 use tauri::{Manager, State};
 use tauri_plugin_dialog::DialogExt;
 
-use crate::commands::{save_persisted_config, AppError, AppState};
+use crate::commands::{save_persisted_config, AppError, AppState, AtomicFlagGuard};
 use crate::containers::{
     inspect_containers, prune_docker as run_docker_prune, DockerPruneResult, DockerPruneScope,
     DockerReport,
@@ -32,26 +32,6 @@ use crate::xcode::{
 const XCODE_UNAVAILABLE_SIZE_KEY: &str = "__xcode_unavailable_simulators__";
 const XCODE_RUNTIME_SIZE_PREFIX: &str = "__xcode_runtime:";
 
-struct AtomicFlagGuard {
-    flag: Arc<AtomicBool>,
-}
-
-impl AtomicFlagGuard {
-    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
-        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .ok()
-            .map(|_| Self {
-                flag: Arc::clone(flag),
-            })
-    }
-}
-
-impl Drop for AtomicFlagGuard {
-    fn drop(&mut self) {
-        self.flag.store(false, Ordering::Release);
-    }
-}
-
 struct SuppressHideGuard {
     app: tauri::AppHandle,
 }
@@ -71,19 +51,34 @@ impl SuppressHideGuard {
     }
 }
 
+fn release_suppress_hide(counter: &AtomicUsize) -> bool {
+    counter.fetch_sub(1, Ordering::AcqRel) == 1
+}
+
 impl Drop for SuppressHideGuard {
     fn drop(&mut self) {
         let app_for_main = self.app.clone();
-        let _ = self.app.run_on_main_thread(move || {
-            if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL) {
-                let _ = window.set_always_on_top(true);
-                let _ = window.show();
-                let _ = window.set_focus();
+        if self
+            .app
+            .run_on_main_thread(move || {
+                let is_last = app_for_main
+                    .try_state::<crate::PopoverState>()
+                    .is_none_or(|popover| release_suppress_hide(&popover.suppress_hide));
+                if is_last {
+                    if let Some(window) = app_for_main.get_webview_window(crate::MAIN_WINDOW_LABEL)
+                    {
+                        let _ = window.set_always_on_top(true);
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                }
+            })
+            .is_err()
+        {
+            if let Some(popover) = self.app.try_state::<crate::PopoverState>() {
+                let _ = release_suppress_hide(&popover.suppress_hide);
             }
-            if let Some(popover) = app_for_main.try_state::<crate::PopoverState>() {
-                popover.suppress_hide.fetch_sub(1, Ordering::AcqRel);
-            }
-        });
+        }
     }
 }
 
@@ -104,6 +99,10 @@ where
     F: FnOnce(&mut Vec<String>),
 {
     let rules = state.current_rules();
+    let _io_guard = state
+        .config_save_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut guard = state
         .ai_config
         .lock()
@@ -349,8 +348,7 @@ pub async fn trash_dev_project_artifacts(
     .map_err(|err| AppError::TaskJoin(err.to_string()))?;
 
     if !result.trashed_paths.is_empty() {
-        reconcile_removed_paths(&state, &result.trashed_paths, result.freed_bytes);
-        crate::sync_tray_disk_status(&app);
+        crate::commands::on_paths_trashed(&app, &state, &result.trashed_paths, result.freed_bytes);
     }
 
     Ok(result)
@@ -412,8 +410,7 @@ pub async fn trash_xcode_items(
             .into_iter()
             .filter(|p| !failed_set.contains(p.as_str()))
             .collect();
-        reconcile_removed_paths(&state, &succeeded, result.freed_bytes);
-        crate::sync_tray_disk_status(&app);
+        crate::commands::on_paths_trashed(&app, &state, &succeeded, result.freed_bytes);
     }
 
     Ok(result)
@@ -436,7 +433,7 @@ pub async fn delete_unavailable_simulators(
         .remove(XCODE_UNAVAILABLE_SIZE_KEY)
         .unwrap_or(0);
 
-    crate::sync_tray_disk_status(&app);
+    let _ = crate::sync_tray_disk_status(&app);
     Ok(XcodeActionResult {
         freed_bytes: if deleted_count > 0 { known_bytes } else { 0 },
         deleted_count,
@@ -463,7 +460,7 @@ pub async fn delete_simulator_runtime(
         .remove(&format!("{XCODE_RUNTIME_SIZE_PREFIX}{identifier}"))
         .unwrap_or(0);
 
-    crate::sync_tray_disk_status(&app);
+    let _ = crate::sync_tray_disk_status(&app);
     Ok(XcodeActionResult {
         freed_bytes: known_bytes,
         deleted_count: 1,
@@ -488,7 +485,7 @@ pub async fn prune_docker_scope(
         .map_err(|err| AppError::TaskJoin(err.to_string()))?
         .map_err(AppError::DevTools)?;
 
-    crate::sync_tray_disk_status(&app);
+    let _ = crate::sync_tray_disk_status(&app);
     Ok(result)
 }
 
@@ -535,8 +532,7 @@ pub async fn trash_dev_toolchain_cache(
     .map_err(|err| AppError::TaskJoin(err.to_string()))?
     .map_err(AppError::DevTools)?;
 
-    reconcile_removed_paths(&state, &[path_for_reconcile], freed);
-    crate::sync_tray_disk_status(&app);
+    crate::commands::on_paths_trashed(&app, &state, &[path_for_reconcile], freed);
     Ok(freed)
 }
 
@@ -550,13 +546,15 @@ pub async fn run_homebrew_clean(
         .map_err(|err| AppError::TaskJoin(err.to_string()))?
         .map_err(AppError::DevTools)?;
 
-    crate::sync_tray_disk_status(&app);
+    let _ = crate::sync_tray_disk_status(&app);
     Ok(result)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Arc;
 
     #[test]
     fn reconcile_size_maps_updates_ancestors_across_maps_and_clears_descendants() {
@@ -620,7 +618,7 @@ mod tests {
 
     #[test]
     fn reconcile_removed_paths_recovers_from_poisoned_locks() {
-        let state = Arc::new(AppState::new(None).expect("init app state"));
+        let state = Arc::new(AppState::new(None, None).expect("init app state"));
         {
             let mut sizes = state
                 .last_sizes
@@ -650,5 +648,14 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         assert!(!sizes.contains_key("/Users/dev/Library/Caches/com.vendor.app"));
+    }
+
+    #[test]
+    fn release_suppress_hide_only_restores_on_last_guard() {
+        let counter = AtomicUsize::new(2);
+        assert!(!release_suppress_hide(&counter));
+        assert_eq!(counter.load(Ordering::Acquire), 1);
+        assert!(release_suppress_hide(&counter));
+        assert_eq!(counter.load(Ordering::Acquire), 0);
     }
 }

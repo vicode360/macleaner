@@ -1,4 +1,15 @@
-import { Layers, Link2, createElement, type IconNode } from "lucide";
+import {
+  AppWindow,
+  ChevronRight,
+  Code2,
+  Folder,
+  Globe,
+  Link2,
+  PackageX,
+  Sparkles,
+  type IconNode,
+} from "lucide";
+import { el, icon, iconTile, type IconTileTone } from "./dom";
 import { formatBytes, formatInt, getCopy } from "./i18n";
 import type { AppLanguage, ScanItem, ScanSummary, StorageCategoryKey } from "./types";
 
@@ -7,6 +18,15 @@ interface CategoryBucket {
   bytes: number;
   count: number;
 }
+
+const CATEGORY_VISUALS: Record<StorageCategoryKey, { icon: IconNode; tone: IconTileTone }> = {
+  developer: { icon: Code2, tone: "blue" },
+  orphan: { icon: PackageX, tone: "purple" },
+  browser: { icon: Globe, tone: "teal" },
+  ai: { icon: Sparkles, tone: "orange" },
+  apps: { icon: AppWindow, tone: "green" },
+  other: { icon: Folder, tone: "gray" },
+};
 
 export function getItemStorageCategory(item: ScanItem): StorageCategoryKey {
   if (item.isOrphanApp || item.category === "orphan") {
@@ -25,30 +45,6 @@ export function getItemStorageCategory(item: ScanItem): StorageCategoryKey {
     return "apps";
   }
   return "other";
-}
-
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-  return node;
-}
-
-function icon(iconNode: IconNode, size = 13): SVGElement {
-  return createElement(iconNode, {
-    width: size,
-    height: size,
-    "stroke-width": 1.75,
-    "aria-hidden": "true",
-  });
 }
 
 export function createStorageBreakdownCard(params: {
@@ -83,14 +79,18 @@ export function createStorageBreakdownCard(params: {
     buckets.reduce((acc, b) => acc + b.bytes, 0),
   );
 
-  const section = el("section", "aqua-panel storage-breakdown-panel");
+  const section = el("section", "settings-section storage-breakdown-section");
 
-  const head = el("div", "surface-row");
-  const titleWrap = el("div", "heading-with-icon");
-  titleWrap.append(icon(Layers, 14), el("h2", "section-heading", sCopy.title));
-  head.append(titleWrap, el("span", "muted storage-hint", sCopy.clickToFilter));
+  const head = el("div", "section-header-row");
+  head.append(
+    el("h2", "section-label", sCopy.title),
+    el("span", "section-meta", sCopy.clickToFilter),
+  );
   section.append(head);
 
+  const group = el("div", "inset-group storage-breakdown-group");
+
+  const barRow = el("div", "group-row storage-bar-row");
   const barTrack = el("div", "storage-bar-track");
   barTrack.setAttribute("role", "group");
   barTrack.setAttribute("aria-label", sCopy.title);
@@ -112,30 +112,37 @@ export function createStorageBreakdownCard(params: {
     });
     barTrack.append(seg);
   }
-  section.append(barTrack);
+  barRow.append(barTrack);
+  group.append(barRow);
 
-  const legend = el("div", "storage-legend");
   for (const bucket of buckets) {
     const label = sCopy.categories[bucket.key];
     const formatted = formatBytes(bucket.bytes, language);
+    const visual = CATEGORY_VISUALS[bucket.key];
 
-    const chip = el("button", "storage-legend-chip");
-    chip.type = "button";
-    chip.title = `${label} · ${formatted}`;
-    chip.append(
-      el("span", `storage-dot is-${bucket.key}`),
-      el("span", "storage-chip-label", label),
-      el("span", "storage-chip-size tabular", formatted),
+    const row = el("button", "group-row is-interactive has-tile storage-cat-row");
+    row.type = "button";
+    row.title = `${label} · ${formatted}`;
+
+    const main = el("span", "group-row-main");
+    main.append(el("span", "group-row-title", label));
+
+    const trailing = el("span", "group-row-trailing");
+    trailing.append(
+      el("span", "group-row-value tabular", formatted),
+      el("span", "row-chevron"),
     );
-    chip.addEventListener("click", () => {
+    trailing.lastElementChild?.append(icon(ChevronRight, 13));
+
+    row.append(iconTile(visual.icon, visual.tone), main, trailing);
+    row.addEventListener("click", () => {
       onSelectCategory(bucket.key);
     });
-    legend.append(chip);
+    group.append(row);
   }
-  section.append(legend);
 
   if (summary.deduplicatedHardlinks > 0) {
-    const footnote = el("div", "hardlink-footnote tabular");
+    const footnote = el("div", "group-row hardlink-footnote tabular");
     footnote.append(
       icon(Link2, 11),
       el(
@@ -147,8 +154,9 @@ export function createStorageBreakdownCard(params: {
         ),
       ),
     );
-    section.append(footnote);
+    group.append(footnote);
   }
 
+  section.append(group);
   return section;
 }

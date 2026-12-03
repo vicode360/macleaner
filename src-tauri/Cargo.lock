@@ -2428,7 +2428,10 @@ version = "0.4.0"
 dependencies = [
  "dirs 6.0.0",
  "jwalk",
+ "libc",
  "log",
+ "objc2",
+ "objc2-foundation",
  "plist",
  "rayon",
  "serde",
@@ -2445,6 +2448,7 @@ dependencies = [
  "tauri-plugin-process",
  "tauri-plugin-updater",
  "thiserror 2.0.21",
+ "tokio",
  "toml 0.8.2",
  "trash",
  "window-vibrancy",
