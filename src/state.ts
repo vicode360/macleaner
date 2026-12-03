@@ -162,7 +162,7 @@ export function dismissFdaBanner(): void {
 
 export const state: AppViewState = {
   activeTab: "resumo",
-  appVersion: "0.4.0",
+  appVersion: "0.4.2",
   theme: readSavedTheme(),
   language: "en",
   languageSeq: 0,
