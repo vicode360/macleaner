@@ -235,8 +235,14 @@ impl AiClassificationCache {
             std::process::id()
         );
         let tmp_path = path.with_file_name(tmp_name);
-        fs::write(&tmp_path, payload)?;
-        fs::rename(&tmp_path, path)?;
+        if let Err(err) = fs::write(&tmp_path, payload) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+        if let Err(err) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
         Ok(())
     }
 

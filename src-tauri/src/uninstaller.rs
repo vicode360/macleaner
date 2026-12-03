@@ -1,13 +1,17 @@
 //! Complete macOS application uninstaller with strict leftover tracing and Trash-based removal.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
+use crate::app_icons::AppIconRegistry;
 use crate::cli::run_command_with_timeout;
 use crate::rules::{
     has_unsafe_raw_path_syntax, normalize_path, path_starts_with_platform, paths_equal_platform,
@@ -18,6 +22,8 @@ use crate::scanner::{dir_disk_size, effective_file_size, TrashFailure};
 const MAX_USER_APP_DEPTH: usize = 2;
 const MIN_APP_NAME_MATCH_LEN: usize = 3;
 const PS_TIMEOUT: Duration = Duration::from_secs(2);
+const SIZE_STREAM_BATCH_SIZE: usize = 6;
+const SIZE_CACHE_TTL: Duration = Duration::from_secs(300);
 const ADMIN_PERMISSION_ERROR: &str =
     "Administrator permission is required to move this app from /Applications to Trash.";
 
@@ -157,6 +163,180 @@ pub struct InstalledAppEntry {
     pub total_size_bytes: u64,
     pub is_running: bool,
     pub leftovers: Vec<AppLeftover>,
+    #[serde(default)]
+    pub icon_id: String,
+    #[serde(default)]
+    pub sizes_pending: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LeftoverSizeUpdate {
+    pub id: String,
+    pub size_bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSizeUpdate {
+    pub id: String,
+    pub app_size_bytes: u64,
+    pub leftovers_size_bytes: u64,
+    pub total_size_bytes: u64,
+    pub leftover_sizes: Vec<LeftoverSizeUpdate>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    tag = "event",
+    content = "data"
+)]
+pub enum UninstallerEvent {
+    AppsDiscovered { apps: Vec<InstalledAppEntry> },
+    SizesUpdated { updates: Vec<AppSizeUpdate> },
+    Finished { total_apps: usize },
+}
+
+/// Filesystem freshness stamp for an uninstaller size-cache entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SizeCacheStamp {
+    pub mtime_secs: u64,
+    pub info_plist_mtime_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SizeCacheEntry {
+    stamp: SizeCacheStamp,
+    size_bytes: u64,
+    cached_at: Instant,
+}
+
+/// TTL- and mtime-validated cache mapping canonical paths to measured disk sizes.
+#[derive(Debug, Default)]
+pub struct UninstallerSizeCache {
+    entries: HashMap<PathBuf, SizeCacheEntry>,
+    generation: AtomicU64,
+}
+
+impl UninstallerSizeCache {
+    #[must_use]
+    pub fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+
+    #[must_use]
+    pub fn lookup_fresh_at(
+        &self,
+        path: &Path,
+        current_stamp: SizeCacheStamp,
+        now: Instant,
+    ) -> Option<u64> {
+        let entry = self.entries.get(path)?;
+        if now.saturating_duration_since(entry.cached_at) > SIZE_CACHE_TTL {
+            return None;
+        }
+        (entry.stamp == current_stamp).then_some(entry.size_bytes)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn get_if_fresh(&self, path: &Path) -> Option<u64> {
+        let current_stamp = path_cache_stamp(path)?;
+        self.lookup_fresh_at(path, current_stamp, Instant::now())
+    }
+
+    #[cfg(test)]
+    pub fn insert(&mut self, path: PathBuf, mtime_secs: u64, size_bytes: u64) {
+        let info_plist_mtime_secs = if is_app_bundle_name(&path) {
+            path_mtime_secs(&path.join("Contents/Info.plist"))
+        } else {
+            None
+        };
+        self.insert_stamped(
+            path,
+            SizeCacheStamp {
+                mtime_secs,
+                info_plist_mtime_secs,
+            },
+            size_bytes,
+        );
+    }
+
+    pub fn insert_stamped(&mut self, path: PathBuf, stamp: SizeCacheStamp, size_bytes: u64) {
+        self.entries.insert(
+            path,
+            SizeCacheEntry {
+                stamp,
+                size_bytes,
+                cached_at: Instant::now(),
+            },
+        );
+    }
+
+    pub fn insert_if_generation(
+        &mut self,
+        expected_generation: u64,
+        path: PathBuf,
+        stamp: SizeCacheStamp,
+        size_bytes: u64,
+    ) -> bool {
+        if self.generation.load(Ordering::Acquire) != expected_generation {
+            return false;
+        }
+        self.insert_stamped(path, stamp, size_bytes);
+        true
+    }
+
+    pub fn remove_prefix(&mut self, path: &Path) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        let normalized = normalize_path(path);
+        let canonical = canonicalize_best_effort(&normalized);
+        self.entries.retain(|key, _| {
+            let matches_norm = path_starts_with_platform(key, &normalized)
+                || path_starts_with_platform(&normalized, key);
+            let matches_canon = canonical.as_ref().is_some_and(|c| {
+                path_starts_with_platform(key, c) || path_starts_with_platform(c, key)
+            });
+            !matches_norm && !matches_canon
+        });
+    }
+}
+
+fn canonicalize_best_effort(path: &Path) -> Option<PathBuf> {
+    if let Ok(canonical) = fs::canonicalize(path) {
+        return Some(canonical);
+    }
+    let mut suffix_parts: Vec<&OsStr> = Vec::new();
+    let mut current = path;
+    while let Some(name) = current.file_name() {
+        suffix_parts.push(name);
+        let Some(parent) = current.parent() else {
+            break;
+        };
+        if let Ok(mut canon_parent) = fs::canonicalize(parent) {
+            for part in suffix_parts.into_iter().rev() {
+                canon_parent.push(part);
+            }
+            return Some(normalize_path(&canon_parent));
+        }
+        current = parent;
+    }
+    None
+}
+
+fn path_cache_stamp(path: &Path) -> Option<SizeCacheStamp> {
+    let mtime_secs = path_mtime_secs(path)?;
+    let info_plist_mtime_secs = if is_app_bundle_name(path) {
+        path_mtime_secs(&path.join("Contents/Info.plist"))
+    } else {
+        None
+    };
+    Some(SizeCacheStamp {
+        mtime_secs,
+        info_plist_mtime_secs,
+    })
 }
 
 /// Summary of moving an application bundle and its verified leftovers to the macOS Trash.
@@ -214,6 +394,29 @@ pub fn list_installed_apps(engine: &RuleEngine) -> Vec<InstalledAppEntry> {
     let app_dirs = default_user_app_dirs(home_dir);
     let running_cmds = fetch_running_commands();
     list_installed_apps_in(&app_dirs, home_dir, &running_cmds, engine)
+}
+
+/// Streams installed user apps in two phases: instant metadata/leftover discovery followed by
+/// parallel batched disk-size measurements backed by an mtime-validated cache.
+pub fn stream_installed_apps<F>(
+    engine: &RuleEngine,
+    size_cache: &Mutex<UninstallerSizeCache>,
+    on_event: F,
+) -> Vec<InstalledAppEntry>
+where
+    F: Fn(UninstallerEvent) + Sync,
+{
+    let home_dir = engine.home_dir();
+    let app_dirs = default_user_app_dirs(home_dir);
+    let running_cmds = fetch_running_commands();
+    stream_installed_apps_in(
+        &app_dirs,
+        home_dir,
+        &running_cmds,
+        engine,
+        size_cache,
+        &on_event,
+    )
 }
 
 /// Validates that `candidate` is either an uninstallable user `.app` bundle or a direct child
@@ -349,10 +552,85 @@ fn list_installed_apps_in(
                 total_size_bytes,
                 is_running,
                 leftovers,
+                icon_id: AppIconRegistry::make_icon_id(&app.canonical_path),
+                sizes_pending: false,
             }
         })
         .collect();
 
+    sort_installed_apps(&mut entries);
+
+    entries
+}
+
+struct PendingAppWork {
+    app_id: String,
+    app_path: PathBuf,
+    cached_app_size: Option<u64>,
+    leftovers: Vec<(String, PathBuf, Option<u64>)>,
+}
+
+struct MeasuredAppBatchItem {
+    update: AppSizeUpdate,
+    cache_rows: Vec<(PathBuf, SizeCacheStamp, u64)>,
+}
+
+fn measure_pending_app(work: &PendingAppWork) -> MeasuredAppBatchItem {
+    let mut cache_rows: Vec<(PathBuf, SizeCacheStamp, u64)> = Vec::new();
+
+    let app_size_bytes = if let Some(size) = work.cached_app_size {
+        size
+    } else {
+        let measured = measure_entry_size(&work.app_path);
+        if let Some(stamp) = path_cache_stamp(&work.app_path) {
+            cache_rows.push((work.app_path.clone(), stamp, measured));
+        }
+        measured
+    };
+
+    let mut leftover_sizes: Vec<LeftoverSizeUpdate> = Vec::with_capacity(work.leftovers.len());
+    let mut leftovers_size_bytes = 0_u64;
+
+    for (leftover_id, leftover_path, cached_size) in &work.leftovers {
+        let size_bytes = if let Some(size) = *cached_size {
+            size
+        } else {
+            let measured = measure_entry_size(leftover_path);
+            if let Some(stamp) = path_cache_stamp(leftover_path) {
+                cache_rows.push((leftover_path.clone(), stamp, measured));
+            }
+            measured
+        };
+        leftovers_size_bytes = leftovers_size_bytes.saturating_add(size_bytes);
+        leftover_sizes.push(LeftoverSizeUpdate {
+            id: leftover_id.clone(),
+            size_bytes,
+        });
+    }
+
+    let total_size_bytes = app_size_bytes.saturating_add(leftovers_size_bytes);
+    MeasuredAppBatchItem {
+        update: AppSizeUpdate {
+            id: work.app_id.clone(),
+            app_size_bytes,
+            leftovers_size_bytes,
+            total_size_bytes,
+            leftover_sizes,
+        },
+        cache_rows,
+    }
+}
+
+fn sort_leftovers(leftovers: &mut [AppLeftover]) {
+    leftovers.sort_by(|a, b| {
+        b.size_bytes
+            .cmp(&a.size_bytes)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.path.cmp(&b.path))
+    });
+}
+
+fn sort_installed_apps(entries: &mut [InstalledAppEntry]) {
     entries.sort_by(|a, b| {
         b.total_size_bytes
             .cmp(&a.total_size_bytes)
@@ -360,7 +638,208 @@ fn list_installed_apps_in(
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.app_path.cmp(&b.app_path))
     });
+}
 
+fn stream_installed_apps_in<F>(
+    app_dirs: &[PathBuf],
+    home_dir: &Path,
+    running_cmds: &[String],
+    engine: &RuleEngine,
+    size_cache: &Mutex<UninstallerSizeCache>,
+    on_event: &F,
+) -> Vec<InstalledAppEntry>
+where
+    F: Fn(UninstallerEvent) + Sync,
+{
+    let discovered = discover_user_apps(app_dirs, engine);
+    if discovered.is_empty() {
+        on_event(UninstallerEvent::AppsDiscovered { apps: Vec::new() });
+        on_event(UninstallerEvent::Finished { total_apps: 0 });
+        return Vec::new();
+    }
+
+    let library_snapshot = scan_library_containers(home_dir, engine);
+    let all_bundle_ids: Vec<String> = discovered
+        .iter()
+        .filter_map(|app| app.metadata.bundle_id_lower.clone())
+        .collect();
+    let running_cmds_lower: Vec<String> =
+        running_cmds.iter().map(|cmd| cmd.to_lowercase()).collect();
+
+    struct PreparedLeftover {
+        traced: TracedLeftover,
+        stamp: Option<SizeCacheStamp>,
+    }
+    struct PreparedApp {
+        app: DiscoveredApp,
+        is_running: bool,
+        app_stamp: Option<SizeCacheStamp>,
+        leftovers: Vec<PreparedLeftover>,
+    }
+
+    let prepared_apps: Vec<PreparedApp> = discovered
+        .into_iter()
+        .map(|app| {
+            let is_running = is_app_running(&app.canonical_path, &running_cmds_lower);
+            let app_stamp = path_cache_stamp(&app.canonical_path);
+            let leftovers = trace_app_leftovers(&app.metadata, &library_snapshot, &all_bundle_ids)
+                .into_iter()
+                .map(|traced| {
+                    let stamp = path_cache_stamp(&traced.canonical_path);
+                    PreparedLeftover { traced, stamp }
+                })
+                .collect();
+            PreparedApp {
+                app,
+                is_running,
+                app_stamp,
+                leftovers,
+            }
+        })
+        .collect();
+
+    let mut entries: Vec<InstalledAppEntry> = Vec::with_capacity(prepared_apps.len());
+    let mut pending_work: Vec<PendingAppWork> = Vec::new();
+    let now = Instant::now();
+
+    let start_generation = {
+        let cache_guard = size_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let generation = cache_guard.generation();
+
+        for prepared in prepared_apps {
+            let app = prepared.app;
+            let app_path_str = app.canonical_path.to_string_lossy().into_owned();
+            let app_id = format!("app:{app_path_str}");
+            let icon_id = AppIconRegistry::make_icon_id(&app.canonical_path);
+            let cached_app_size = prepared
+                .app_stamp
+                .and_then(|stamp| cache_guard.lookup_fresh_at(&app.canonical_path, stamp, now));
+            let mut all_cached = cached_app_size.is_some();
+
+            let mut leftovers: Vec<AppLeftover> = Vec::with_capacity(prepared.leftovers.len());
+            let mut pending_leftovers: Vec<(String, PathBuf, Option<u64>)> =
+                Vec::with_capacity(prepared.leftovers.len());
+
+            for prepared_leftover in prepared.leftovers {
+                let traced = prepared_leftover.traced;
+                let cached_size = prepared_leftover.stamp.and_then(|stamp| {
+                    cache_guard.lookup_fresh_at(&traced.canonical_path, stamp, now)
+                });
+                if cached_size.is_none() {
+                    all_cached = false;
+                }
+                let path_str = traced.canonical_path.to_string_lossy().into_owned();
+                let leftover_id = format!("{}:{path_str}", traced.kind);
+                pending_leftovers.push((leftover_id.clone(), traced.canonical_path, cached_size));
+                leftovers.push(AppLeftover {
+                    id: leftover_id,
+                    kind: traced.kind.to_string(),
+                    name: traced.name,
+                    path: path_str,
+                    size_bytes: cached_size.unwrap_or(0),
+                    selected_by_default: traced.kind != "group_containers",
+                });
+            }
+
+            sort_leftovers(&mut leftovers);
+            let app_size_bytes = cached_app_size.unwrap_or(0);
+            let leftovers_size_bytes = leftovers
+                .iter()
+                .map(|item| item.size_bytes)
+                .fold(0_u64, u64::saturating_add);
+            let total_size_bytes = app_size_bytes.saturating_add(leftovers_size_bytes);
+            let sizes_pending = !all_cached;
+
+            if sizes_pending {
+                pending_work.push(PendingAppWork {
+                    app_id: app_id.clone(),
+                    app_path: app.canonical_path,
+                    cached_app_size,
+                    leftovers: pending_leftovers,
+                });
+            }
+
+            entries.push(InstalledAppEntry {
+                id: app_id,
+                name: app.metadata.display_name,
+                bundle_id: app.metadata.bundle_id,
+                version: app.metadata.version,
+                app_path: app_path_str,
+                app_size_bytes,
+                leftovers_size_bytes,
+                total_size_bytes,
+                is_running: prepared.is_running,
+                leftovers,
+                icon_id,
+                sizes_pending,
+            });
+        }
+
+        generation
+    };
+
+    sort_installed_apps(&mut entries);
+    on_event(UninstallerEvent::AppsDiscovered {
+        apps: entries.clone(),
+    });
+
+    if !pending_work.is_empty() {
+        let mut entry_index_by_id: HashMap<String, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+
+        for batch in pending_work.chunks(SIZE_STREAM_BATCH_SIZE) {
+            let batch_results: Vec<MeasuredAppBatchItem> =
+                batch.par_iter().map(measure_pending_app).collect();
+
+            let mut updates: Vec<AppSizeUpdate> = Vec::with_capacity(batch_results.len());
+            {
+                let mut cache_guard = size_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for MeasuredAppBatchItem { update, cache_rows } in batch_results {
+                    for (path, stamp, size) in cache_rows {
+                        cache_guard.insert_if_generation(start_generation, path, stamp, size);
+                    }
+                    if let Some(&idx) = entry_index_by_id.get(&update.id) {
+                        let entry = &mut entries[idx];
+                        entry.app_size_bytes = update.app_size_bytes;
+                        entry.leftovers_size_bytes = update.leftovers_size_bytes;
+                        entry.total_size_bytes = update.total_size_bytes;
+                        entry.sizes_pending = false;
+
+                        let size_by_id: HashMap<&str, u64> = update
+                            .leftover_sizes
+                            .iter()
+                            .map(|item| (item.id.as_str(), item.size_bytes))
+                            .collect();
+                        for leftover in &mut entry.leftovers {
+                            if let Some(&size) = size_by_id.get(leftover.id.as_str()) {
+                                leftover.size_bytes = size;
+                            }
+                        }
+                        sort_leftovers(&mut entry.leftovers);
+                    }
+                    updates.push(update);
+                }
+            }
+
+            if !updates.is_empty() {
+                on_event(UninstallerEvent::SizesUpdated { updates });
+            }
+        }
+
+        sort_installed_apps(&mut entries);
+        entry_index_by_id.clear();
+    }
+
+    on_event(UninstallerEvent::Finished {
+        total_apps: entries.len(),
+    });
     entries
 }
 
@@ -1126,6 +1605,18 @@ fn is_app_running(canonical_app_path: &Path, running_cmds_lower: &[String]) -> b
             .trim_start_matches(['"', '\''])
             .starts_with(&prefix)
     })
+}
+
+fn path_mtime_secs(path: &Path) -> Option<u64> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    meta.modified()
+        .ok()?
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .map(|duration| duration.as_secs())
 }
 
 fn measure_entry_size(path: &Path) -> u64 {
@@ -2228,5 +2719,312 @@ tcc_user_paths = ["~/Library/Mail", "~/Library/Messages", "~/Library/Safari"]
                 .to_string(),
         ];
         assert!(!is_app_running(app_path, &cmds_cli_arg));
+    }
+
+    #[test]
+    fn size_cache_handles_fresh_hits_mtime_invalidation_and_prefix_removal() {
+        let fx = TempFixture::new("size_cache");
+        let app_path = fx.write_app(
+            "CacheApp.app",
+            "com.vendor.cacheapp",
+            "CacheApp",
+            "CacheApp",
+            "1.0",
+            2048,
+        );
+        let cache_dir =
+            fx.write_library_dir_file("Library/Caches/com.vendor.cacheapp", "data.bin", 1024);
+
+        let mtime = path_mtime_secs(&app_path).expect("app mtime");
+        let cache_mtime = path_mtime_secs(&cache_dir).expect("cache dir mtime");
+
+        let mut cache = UninstallerSizeCache::default();
+        assert_eq!(cache.get_if_fresh(&app_path), None);
+
+        cache.insert(app_path.clone(), mtime, 9999);
+        cache.insert(cache_dir.clone(), cache_mtime, 4444);
+        assert_eq!(cache.get_if_fresh(&app_path), Some(9999));
+        assert_eq!(cache.get_if_fresh(&cache_dir), Some(4444));
+
+        // Stale mtime invalidates entry
+        cache.insert(app_path.clone(), mtime.saturating_sub(60), 9999);
+        assert_eq!(cache.get_if_fresh(&app_path), None);
+
+        // Prefix removal evicts matching subtree entries
+        cache.insert(app_path.clone(), mtime, 9999);
+        cache.remove_prefix(&fx.apps_dir);
+        assert_eq!(cache.get_if_fresh(&app_path), None);
+        assert_eq!(cache.get_if_fresh(&cache_dir), Some(4444));
+    }
+
+    #[test]
+    fn stream_installed_apps_emits_two_phases_and_uses_warm_cache() {
+        let fx = TempFixture::new("stream_two_phase");
+        let engine = fx.engine();
+
+        let alpha_path = fx.write_app(
+            "Alpha.app",
+            "com.vendor.alpha",
+            "Alpha",
+            "Alpha",
+            "1.0",
+            4096,
+        );
+        let beta_path = fx.write_app("Beta.app", "com.vendor.beta", "Beta", "Beta", "2.0", 8192);
+        fx.write_library_dir_file("Library/Caches/com.vendor.alpha", "a.bin", 2048);
+        fx.write_library_dir_file("Library/Caches/com.vendor.beta", "b.bin", 1024);
+
+        let size_cache = Mutex::new(UninstallerSizeCache::default());
+        let cold_events: Mutex<Vec<UninstallerEvent>> = Mutex::new(Vec::new());
+
+        let cold_result = stream_installed_apps_in(
+            std::slice::from_ref(&fx.apps_dir),
+            &fx.home_dir,
+            &[],
+            &engine,
+            &size_cache,
+            &|event| {
+                cold_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            },
+        );
+
+        let events = cold_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            events.len() >= 3,
+            "expected AppsDiscovered, >=1 SizesUpdated, and Finished, got {}",
+            events.len()
+        );
+
+        match &events[0] {
+            UninstallerEvent::AppsDiscovered { apps } => {
+                assert_eq!(apps.len(), 2);
+                assert!(apps.iter().all(|a| a.sizes_pending));
+                assert!(apps.iter().all(|a| a.icon_id.starts_with("app_")));
+            }
+            other => panic!("expected AppsDiscovered first, got {other:?}"),
+        }
+
+        let mut updated_ids = HashSet::new();
+        for event in &events[1..events.len() - 1] {
+            match event {
+                UninstallerEvent::SizesUpdated { updates } => {
+                    for update in updates {
+                        assert!(update.app_size_bytes > 0);
+                        assert!(update.total_size_bytes >= update.app_size_bytes);
+                        updated_ids.insert(update.id.clone());
+                    }
+                }
+                other => panic!("expected SizesUpdated in middle, got {other:?}"),
+            }
+        }
+        assert_eq!(updated_ids.len(), 2);
+
+        match events.last() {
+            Some(UninstallerEvent::Finished { total_apps }) => assert_eq!(*total_apps, 2),
+            other => panic!("expected Finished last, got {other:?}"),
+        }
+
+        assert_eq!(cold_result.len(), 2);
+        assert!(cold_result.iter().all(|a| !a.sizes_pending));
+        assert!(cold_result[0].total_size_bytes >= cold_result[1].total_size_bytes);
+        assert_eq!(
+            cold_result
+                .iter()
+                .find(|a| Path::new(&a.app_path) == alpha_path)
+                .expect("alpha present")
+                .icon_id,
+            AppIconRegistry::make_icon_id(&alpha_path)
+        );
+        assert_eq!(
+            cold_result
+                .iter()
+                .find(|a| Path::new(&a.app_path) == beta_path)
+                .expect("beta present")
+                .icon_id,
+            AppIconRegistry::make_icon_id(&beta_path)
+        );
+
+        // Warm run: all sizes hit cache, so Phase 1 emits sizes_pending=false and skips SizesUpdated
+        let warm_events: Mutex<Vec<UninstallerEvent>> = Mutex::new(Vec::new());
+        let warm_result = stream_installed_apps_in(
+            std::slice::from_ref(&fx.apps_dir),
+            &fx.home_dir,
+            &[],
+            &engine,
+            &size_cache,
+            &|event| {
+                warm_events
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            },
+        );
+
+        let warm = warm_events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            warm.len(),
+            2,
+            "warm cache should emit AppsDiscovered + Finished only"
+        );
+        match &warm[0] {
+            UninstallerEvent::AppsDiscovered { apps } => {
+                assert_eq!(apps.len(), 2);
+                assert!(apps.iter().all(|a| !a.sizes_pending));
+                assert!(apps.iter().all(|a| a.total_size_bytes > 0));
+            }
+            other => panic!("expected AppsDiscovered first on warm run, got {other:?}"),
+        }
+        assert!(matches!(
+            warm[1],
+            UninstallerEvent::Finished { total_apps: 2 }
+        ));
+        assert_eq!(warm_result, cold_result);
+    }
+
+    #[test]
+    fn size_cache_evicts_ancestors_descendants_and_already_deleted_canonical_paths() {
+        let fx = TempFixture::new("size_cache_ancestors");
+        let parent_cache =
+            fx.write_library_dir_file("Library/Caches/com.vendor.anc", "root.bin", 1024);
+        let child_dir = parent_cache.join("nested");
+        fs::create_dir_all(&child_dir).expect("create nested child dir");
+        let grandchild = child_dir.join("leaf.bin");
+        fs::write(&grandchild, b"leaf").expect("write grandchild");
+        let kept_cache =
+            fx.write_library_dir_file("Library/Caches/com.vendor.kept", "keep.bin", 512);
+
+        let canon_parent = fs::canonicalize(&parent_cache).expect("canon parent");
+        let canon_child = fs::canonicalize(&child_dir).expect("canon child");
+        let canon_kept = fs::canonicalize(&kept_cache).expect("canon kept");
+
+        let mut cache = UninstallerSizeCache::default();
+        cache.insert(
+            canon_parent.clone(),
+            path_mtime_secs(&canon_parent).expect("parent mtime"),
+            5000,
+        );
+        cache.insert(
+            canon_child.clone(),
+            path_mtime_secs(&canon_child).expect("child mtime"),
+            2000,
+        );
+        cache.insert(
+            canon_kept.clone(),
+            path_mtime_secs(&canon_kept).expect("kept mtime"),
+            1000,
+        );
+
+        // Simulate path already moved to Trash before remove_prefix runs (via symlinked alias path)
+        #[cfg(unix)]
+        let raw_deleted_child = {
+            let alias_home = fx.root.join("alias_home");
+            std::os::unix::fs::symlink(&fx.home_dir, &alias_home).expect("symlink home alias");
+            alias_home.join("Library/Caches/com.vendor.anc/nested")
+        };
+        #[cfg(not(unix))]
+        let raw_deleted_child = fx.root.join("home/Library/Caches/com.vendor.anc/nested");
+        fs::remove_dir_all(&child_dir).expect("remove child before invalidation");
+
+        cache.remove_prefix(&raw_deleted_child);
+
+        assert_eq!(
+            cache.get_if_fresh(&canon_parent),
+            None,
+            "ancestor cached entry must be evicted when a child is removed"
+        );
+        assert!(
+            !cache.entries.contains_key(&canon_child),
+            "already-deleted canonical path must be evicted via nearest existing ancestor"
+        );
+        assert_eq!(
+            cache.get_if_fresh(&canon_kept),
+            Some(1000),
+            "unrelated sibling entry must stay cached"
+        );
+
+        // TTL expiry & Info.plist mtime invalidation
+        let app_path = fx.write_app(
+            "Stamped.app",
+            "com.vendor.stamped",
+            "Stamped",
+            "Stamped",
+            "1.0",
+            2048,
+        );
+        let stamp = path_cache_stamp(&app_path).expect("app stamp");
+        assert!(stamp.info_plist_mtime_secs.is_some());
+        cache.insert_stamped(app_path.clone(), stamp, 7777);
+        assert_eq!(
+            cache.lookup_fresh_at(&app_path, stamp, Instant::now()),
+            Some(7777)
+        );
+        assert_eq!(
+            cache.lookup_fresh_at(
+                &app_path,
+                stamp,
+                Instant::now() + SIZE_CACHE_TTL + Duration::from_secs(1)
+            ),
+            None,
+            "expired TTL must invalidate cache entry"
+        );
+        let changed_plist_stamp = SizeCacheStamp {
+            mtime_secs: stamp.mtime_secs,
+            info_plist_mtime_secs: stamp.info_plist_mtime_secs.map(|t| t + 10),
+        };
+        assert_eq!(
+            cache.lookup_fresh_at(&app_path, changed_plist_stamp, Instant::now()),
+            None,
+            "changed Contents/Info.plist mtime must invalidate .app cache entry"
+        );
+    }
+
+    #[test]
+    fn stream_installed_apps_skips_cache_writes_when_invalidated_mid_scan() {
+        let fx = TempFixture::new("stream_gen_guard");
+        let engine = fx.engine();
+
+        let alpha_path = fx.write_app(
+            "Alpha.app",
+            "com.vendor.alpha",
+            "Alpha",
+            "Alpha",
+            "1.0",
+            4096,
+        );
+        let size_cache = Mutex::new(UninstallerSizeCache::default());
+
+        let _ = stream_installed_apps_in(
+            std::slice::from_ref(&fx.apps_dir),
+            &fx.home_dir,
+            &[],
+            &engine,
+            &size_cache,
+            &|event| {
+                if matches!(event, UninstallerEvent::AppsDiscovered { .. }) {
+                    size_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .remove_prefix(&alpha_path);
+                }
+            },
+        );
+
+        let guard = size_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(
+            guard.get_if_fresh(&alpha_path),
+            None,
+            "Phase 2 must skip writing stale measured sizes after mid-scan invalidation"
+        );
     }
 }

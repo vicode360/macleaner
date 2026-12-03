@@ -8,59 +8,65 @@
   </head>
   <body data-health="healthy">
     <main id="app" class="popover-shell">
-      <header class="popover-header">
-        <div class="brand">
-          <span id="brand-icon-slot" class="brand-mark" aria-hidden="true"></span>
-          <h1 translate="no">Macleaner</h1>
-          <span id="version-tag" class="version-tag tabular">v0.4.0</span>
-        </div>
-        <div class="header-actions">
-          <button
-            id="update-header-btn"
-            type="button"
-            class="update-pill"
-            aria-label="Check for updates"
-            title="Check for updates"
-          ></button>
-          <button
-            id="rescan-icon-btn"
-            type="button"
-            class="icon-btn"
-            aria-label="Rescan disk"
-            title="Rescan disk"
-          ></button>
-        </div>
-      </header>
+      <div class="popover-toolbar">
+        <header class="popover-header">
+          <div class="brand">
+            <span id="brand-icon-slot" class="brand-mark" aria-hidden="true"></span>
+            <h1 translate="no">Macleaner</h1>
+          </div>
+          <div class="header-actions">
+            <button
+              id="update-header-btn"
+              type="button"
+              class="update-pill"
+              aria-label="Check for updates"
+              title="Check for updates"
+              hidden
+            ></button>
+            <button
+              id="rescan-icon-btn"
+              type="button"
+              class="icon-btn"
+              aria-label="Rescan disk"
+              title="Rescan disk"
+            ></button>
+          </div>
+        </header>
 
-      <nav id="tab-list" class="segmented-control" role="tablist" aria-label="Main navigation">
-        <button
-          id="tab-resumo"
-          type="button"
-          class="segment-btn is-active"
-          role="tab"
-          aria-selected="true"
-          aria-controls="panel-resumo"
-          data-tab="resumo"
-        ></button>
-        <button
-          id="tab-itens"
-          type="button"
-          class="segment-btn"
-          role="tab"
-          aria-selected="false"
-          aria-controls="panel-itens"
-          data-tab="itens"
-        ></button>
-        <button
-          id="tab-ajustes"
-          type="button"
-          class="segment-btn"
-          role="tab"
-          aria-selected="false"
-          aria-controls="panel-ajustes"
-          data-tab="ajustes"
-        ></button>
-      </nav>
+        <nav id="tab-list" class="segmented-control" role="tablist" aria-label="Main navigation" style="--active-idx: 0">
+          <span class="segment-thumb" aria-hidden="true"></span>
+          <button
+            id="tab-resumo"
+            type="button"
+            class="segment-btn is-active"
+            role="tab"
+            tabindex="0"
+            aria-selected="true"
+            aria-controls="panel-resumo"
+            data-tab="resumo"
+          ></button>
+          <button
+            id="tab-itens"
+            type="button"
+            class="segment-btn"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-itens"
+            data-tab="itens"
+          ></button>
+          <button
+            id="tab-ajustes"
+            type="button"
+            class="segment-btn"
+            role="tab"
+            tabindex="-1"
+            aria-selected="false"
+            aria-controls="panel-ajustes"
+            data-tab="ajustes"
+          ></button>
+        </nav>
+      </div>
 
       <section
         id="panel-resumo"
@@ -91,7 +97,7 @@
           <p id="confirm-message" class="confirm-message"></p>
         </div>
         <div class="confirm-actions">
-          <button id="confirm-cancel-btn" type="button" class="btn btn-ghost btn-xs">Cancel</button>
+          <button id="confirm-cancel-btn" type="button" class="btn btn-secondary btn-xs">Cancel</button>
           <button id="confirm-accept-btn" type="button" class="btn btn-danger btn-xs">
             Move to Trash
           </button>

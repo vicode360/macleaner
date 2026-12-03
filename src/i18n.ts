@@ -29,8 +29,16 @@ export interface CopyBundle {
     warn: string;
     critical: string;
     freeOf: (free: string, total: string) => string;
+    availableOf: (total: string) => string;
+    usedPct: (pct: number) => string;
     inUse: string;
-    mapped: string;
+    purgeable: string;
+    free: string;
+    fdaBannerText: string;
+    fdaBannerTooltip: string;
+    fdaGrantAction: string;
+    fdaDismissAria: string;
+    fdaOpenError: (err: string) => string;
   };
   summary: {
     smartCleanup: string;
@@ -45,7 +53,9 @@ export interface CopyBundle {
     aiRefining: (count: number) => string;
     cleanSafeCount: (count: number) => string;
     safeLabel: (size: string) => string;
+    reclaimableLabel: (size: string) => string;
     largestCulprits: string;
+    utilities: string;
     viewAll: string;
     uninstallerTitle: string;
     uninstallerSubtitle: string;
@@ -112,11 +122,19 @@ export interface CopyBundle {
     loading: string;
     languageLabel: string;
     languageHint: string;
+    appearance: string;
+    appearanceHint: string;
+    themeSystem: string;
+    themeLight: string;
+    themeDark: string;
+    checkForUpdates: string;
     autostartLabel: string;
     autostartHint: string;
     lowDiskAlertShort: string;
     lowDiskAlertHint: string;
     devToolsSection: string;
+    generalSection: string;
+    advancedSection: string;
     devModeLabel: string;
     devModeHint: string;
     openDevTools: string;
@@ -212,7 +230,6 @@ export interface CopyBundle {
       tools: string;
     };
     refreshAria: string;
-    loading: string;
     loadError: (err: string) => string;
     cleanAction: string;
     cleaningAction: string;
@@ -327,7 +344,9 @@ export interface CopyBundle {
     resetSearch: string;
     runningBadge: string;
     runningTooltip: string;
+    calculatingSize: string;
     leftoversSummary: (count: number, size: string) => string;
+    leftoversCountOnly: (count: number) => string;
     appOnly: string;
     appBundleBadge: string;
     appBundleLockedAria: string;
@@ -377,8 +396,17 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       warn: "Atenção",
       critical: "Crítico",
       freeOf: (free, total) => `${free} livres de ${total}`,
+      availableOf: (total) => `disponíveis de ${total}`,
+      usedPct: (pct) => `${pct}% usado`,
       inUse: "Em uso",
-      mapped: "Mapeado",
+      purgeable: "Purgável",
+      free: "Livre",
+      fdaBannerText: "Sem Acesso Total ao Disco — alguns caches protegidos",
+      fdaBannerTooltip:
+        "Conceda Acesso Total ao Disco nos Ajustes do Sistema para varrer caches de Mail, Safari e pastas protegidas.",
+      fdaGrantAction: "Conceder",
+      fdaDismissAria: "Dispensar aviso de Acesso Total ao Disco",
+      fdaOpenError: (err) => `Erro ao abrir Ajustes de Acesso Total ao Disco: ${err}`,
     },
     summary: {
       smartCleanup: "Limpeza Inteligente",
@@ -386,7 +414,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       foldersAnalyzed: (count) => `${count} pastas pesadas analisadas`,
       idleHint: "Varre caches, Xcode, navegadores e subpastas com envio seguro à Lixeira.",
       scanDisk: "Escanear Disco",
-      rescan: "Escanear Novamente",
+      rescan: "Reescanear",
       scanning: "Escaneando…",
       startingScan: "Iniciando varredura…",
       scanningPath: (path) => `Escaneando ${path}…`,
@@ -394,7 +422,9 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         count === 1 ? "IA refinando 1 item…" : `IA refinando ${count} itens…`,
       cleanSafeCount: (count) => `Limpar Seguros (${count})`,
       safeLabel: (size) => `${size} seguros`,
+      reclaimableLabel: (size) => `${size} recuperáveis`,
       largestCulprits: "Maiores Vilões",
+      utilities: "Utilitários",
       viewAll: "Ver todos",
       uninstallerTitle: "Desinstalador de Apps",
       uninstallerSubtitle: "Remove apps + sobras em ~/Library",
@@ -476,11 +506,19 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Carregando ajustes…",
       languageLabel: "Idioma",
       languageHint: "Define o idioma da interface e das análises geradas pela IA.",
+      appearance: "Aparência",
+      appearanceHint: "Escolha Claro, Escuro ou siga a aparência do macOS.",
+      themeSystem: "Sistema",
+      themeLight: "Claro",
+      themeDark: "Escuro",
+      checkForUpdates: "Buscar Atualizações",
       autostartLabel: "Iniciar com o macOS",
       autostartHint: "Abre o Macleaner na barra de menus ao iniciar a sessão.",
       lowDiskAlertShort: "Alerta de disco (<15%)",
       lowDiskAlertHint: "Envia uma notificação nativa quando o volume ficar abaixo de 15% livres.",
       devToolsSection: "Ferramentas Dev",
+      generalSection: "Geral",
+      advancedSection: "Avançado",
       devModeLabel: "Modo Desenvolvedor",
       devModeHint: "Ativa limpeza avançada para Projetos, Xcode, Docker e Homebrew.",
       openDevTools: "Abrir Ferramentas Dev",
@@ -584,7 +622,6 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         tools: "Ferram.",
       },
       refreshAria: "Atualizar seção Dev",
-      loading: "Inspecionando ambiente…",
       loadError: (err) => `Erro ao inspecionar: ${err}`,
       cleanAction: "Limpar",
       cleaningAction: "Limpando…",
@@ -724,8 +761,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       resetSearch: "Limpar busca",
       runningBadge: "Em execução",
       runningTooltip: "Encerre este app antes de desinstalar para uma remoção limpa",
+      calculatingSize: "Calculando…",
       leftoversSummary: (count, size) =>
         count === 1 ? `1 sobra · ${size}` : `${count} sobras · ${size}`,
+      leftoversCountOnly: (count) => (count === 1 ? "1 sobra" : `${count} sobras`),
       appOnly: "Apenas o app",
       appBundleBadge: "App",
       appBundleLockedAria: "Pacote do aplicativo (sempre incluído)",
@@ -800,8 +839,17 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       warn: "Warning",
       critical: "Critical",
       freeOf: (free, total) => `${free} free of ${total}`,
+      availableOf: (total) => `available of ${total}`,
+      usedPct: (pct) => `${pct}% used`,
       inUse: "Used",
-      mapped: "Mapped",
+      purgeable: "Purgeable",
+      free: "Free",
+      fdaBannerText: "Full Disk Access off — some caches hidden",
+      fdaBannerTooltip:
+        "Grant Full Disk Access in System Settings so Macleaner can scan protected caches like Mail and Safari.",
+      fdaGrantAction: "Grant Access",
+      fdaDismissAria: "Dismiss Full Disk Access notice",
+      fdaOpenError: (err) => `Could not open Full Disk Access settings: ${err}`,
     },
     summary: {
       smartCleanup: "Smart Cleanup",
@@ -817,7 +865,9 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         count === 1 ? "AI refining 1 item…" : `AI refining ${count} items…`,
       cleanSafeCount: (count) => `Clean Safe (${count})`,
       safeLabel: (size) => `${size} safe`,
+      reclaimableLabel: (size) => `${size} reclaimable`,
       largestCulprits: "Largest Culprits",
+      utilities: "Utilities",
       viewAll: "View all",
       uninstallerTitle: "App Uninstaller",
       uninstallerSubtitle: "Uninstall apps + ~/Library leftovers",
@@ -899,11 +949,19 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Loading settings…",
       languageLabel: "Language",
       languageHint: "Sets the interface language and AI analysis summaries.",
+      appearance: "Appearance",
+      appearanceHint: "Choose Light, Dark, or match your macOS appearance.",
+      themeSystem: "System",
+      themeLight: "Light",
+      themeDark: "Dark",
+      checkForUpdates: "Check for Updates",
       autostartLabel: "Launch at login",
       autostartHint: "Opens Macleaner in the menu bar when macOS starts.",
       lowDiskAlertShort: "Low-disk alert (<15%)",
       lowDiskAlertHint: "Sends a native notification when free volume space drops below 15%.",
       devToolsSection: "Developer Tools",
+      generalSection: "General",
+      advancedSection: "Advanced",
       devModeLabel: "Developer Mode",
       devModeHint: "Enable advanced cleanup tools for Projects, Xcode, Docker, and Homebrew.",
       openDevTools: "Open Developer Tools",
@@ -1007,7 +1065,6 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         tools: "Tools",
       },
       refreshAria: "Refresh Dev section",
-      loading: "Inspecting environment…",
       loadError: (err) => `Inspection error: ${err}`,
       cleanAction: "Clean",
       cleaningAction: "Cleaning…",
@@ -1147,8 +1204,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       resetSearch: "Clear search",
       runningBadge: "Running",
       runningTooltip: "Quit this app before uninstalling for a clean removal",
+      calculatingSize: "Calculating…",
       leftoversSummary: (count, size) =>
         count === 1 ? `1 leftover · ${size}` : `${count} leftovers · ${size}`,
+      leftoversCountOnly: (count) => (count === 1 ? "1 leftover" : `${count} leftovers`),
       appOnly: "App only",
       appBundleBadge: "App",
       appBundleLockedAria: "Application bundle (always included)",
@@ -1219,8 +1278,17 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       warn: "Atención",
       critical: "Crítico",
       freeOf: (free, total) => `${free} libres de ${total}`,
+      availableOf: (total) => `disponibles de ${total}`,
+      usedPct: (pct) => `${pct}% usado`,
       inUse: "En uso",
-      mapped: "Mapeado",
+      purgeable: "Purgable",
+      free: "Libre",
+      fdaBannerText: "Sin Acceso Total al Disco — cachés ocultos",
+      fdaBannerTooltip:
+        "Concede Acceso Total al Disco en Ajustes del Sistema para analizar cachés protegidos como Mail y Safari.",
+      fdaGrantAction: "Permitir",
+      fdaDismissAria: "Descartar aviso de Acceso Total al Disco",
+      fdaOpenError: (err) => `No se pudieron abrir los ajustes de Acceso Total al Disco: ${err}`,
     },
     summary: {
       smartCleanup: "Limpieza Inteligente",
@@ -1228,7 +1296,7 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       foldersAnalyzed: (count) => `${count} carpetas pesadas analizadas`,
       idleHint: "Analiza cachés, Xcode, navegadores y subcarpetas con envío seguro a la Papelera.",
       scanDisk: "Escanear Disco",
-      rescan: "Escanear de Nuevo",
+      rescan: "Reescanear",
       scanning: "Escaneando…",
       startingScan: "Iniciando escaneo…",
       scanningPath: (path) => `Escaneando ${path}…`,
@@ -1236,7 +1304,9 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         count === 1 ? "IA refinando 1 ítem…" : `IA refinando ${count} ítems…`,
       cleanSafeCount: (count) => `Limpiar Seguros (${count})`,
       safeLabel: (size) => `${size} seguros`,
+      reclaimableLabel: (size) => `${size} recuperables`,
       largestCulprits: "Mayores Ocupantes",
+      utilities: "Utilidades",
       viewAll: "Ver todos",
       uninstallerTitle: "Desinstalador de Apps",
       uninstallerSubtitle: "Desinstala apps + restos en ~/Library",
@@ -1318,11 +1388,19 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       loading: "Cargando ajustes…",
       languageLabel: "Idioma",
       languageHint: "Define el idioma de la interfaz y del análisis de IA.",
+      appearance: "Apariencia",
+      appearanceHint: "Elige Claro, Oscuro o sigue la apariencia de macOS.",
+      themeSystem: "Sistema",
+      themeLight: "Claro",
+      themeDark: "Oscuro",
+      checkForUpdates: "Buscar Actualizaciones",
       autostartLabel: "Iniciar con macOS",
       autostartHint: "Abre Macleaner en la barra de menú al iniciar sesión.",
       lowDiskAlertShort: "Alerta de disco (<15%)",
       lowDiskAlertHint: "Envía una notificación nativa cuando el volumen cae del 15% libre.",
       devToolsSection: "Herramientas Dev",
+      generalSection: "General",
+      advancedSection: "Avanzado",
       devModeLabel: "Modo Desarrollador",
       devModeHint: "Activa limpieza avanzada para Proyectos, Xcode, Docker y Homebrew.",
       openDevTools: "Abrir Herramientas Dev",
@@ -1426,7 +1504,6 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
         tools: "Herram.",
       },
       refreshAria: "Actualizar sección Dev",
-      loading: "Inspeccionando entorno…",
       loadError: (err) => `Error al inspeccionar: ${err}`,
       cleanAction: "Limpiar",
       cleaningAction: "Limpiando…",
@@ -1566,8 +1643,10 @@ const BUNDLES: Record<AppLanguage, CopyBundle> = {
       resetSearch: "Limpiar búsqueda",
       runningBadge: "En ejecución",
       runningTooltip: "Cierra esta app antes de desinstalar para una eliminación limpia",
+      calculatingSize: "Calculando…",
       leftoversSummary: (count, size) =>
         count === 1 ? `1 resto · ${size}` : `${count} restos · ${size}`,
+      leftoversCountOnly: (count) => (count === 1 ? "1 resto" : `${count} restos`),
       appOnly: "Solo la app",
       appBundleBadge: "App",
       appBundleLockedAria: "Paquete de la app (siempre incluido)",

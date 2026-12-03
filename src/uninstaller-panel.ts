@@ -1,35 +1,40 @@
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import {
+  AppWindow,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
   FolderOpen,
   PackageX,
-  RefreshCw,
   Search,
   Trash2,
   X,
-  createElement,
-  type IconNode,
 } from "lucide";
-import type { CleanedPathItem } from "./dev-panel";
+import {
+  basenameOf,
+  createEmptyState,
+  createSearchSortBar,
+  createSkeletonList,
+  el,
+  icon,
+  normalizeMacPath,
+  shortenHomePath,
+  type SearchSortBar,
+} from "./dom";
 import { createDustBar } from "./dust-bar";
 import { formatBytes, getCopy } from "./i18n";
+import type { CleanedPathItem, SubPanelConfirmRequest } from "./state";
 import type {
   AppLeftover,
   AppLanguage,
+  AppSizeUpdate,
   InstalledAppEntry,
+  UninstallerEvent,
   UninstallResult,
 } from "./types";
 
 type AppSort = "largest" | "name";
-
-export interface UninstallerConfirmRequest {
-  isPermanent: boolean;
-  getLabel: () => string;
-  getActionLabel: (inProgress: boolean) => string;
-  onConfirm: () => Promise<void>;
-}
+export type UninstallerConfirmRequest = SubPanelConfirmRequest;
 
 export interface UninstallerPanelDeps {
   container: HTMLElement;
@@ -59,6 +64,7 @@ interface UninstallerPanelState {
   apps: InstalledAppEntry[];
   loaded: boolean;
   loading: boolean;
+  streaming: boolean;
   error: string | null;
   mutating: boolean;
   searchQuery: string;
@@ -70,47 +76,20 @@ interface UninstallerPanelState {
 
 interface UninstallerShell {
   controls: HTMLElement;
-  searchInput: HTMLInputElement;
-  searchClearBtn: HTMLButtonElement;
-  sortSelect: HTMLSelectElement;
+  searchBar: SearchSortBar<AppSort>;
   summaryStrip: HTMLElement;
   listHost: HTMLElement;
 }
 
-function el<K extends keyof HTMLElementTagNameMap>(
-  tag: K,
-  className?: string,
-  text?: string,
-): HTMLElementTagNameMap[K] {
-  const node = document.createElement(tag);
-  if (className) {
-    node.className = className;
-  }
-  if (text !== undefined) {
-    node.textContent = text;
-  }
-  return node;
-}
-
-function icon(iconNode: IconNode, size = 13): SVGElement {
-  return createElement(iconNode, {
-    width: size,
-    height: size,
-    "stroke-width": 1.75,
-    "aria-hidden": "true",
-  });
-}
-
-function shortenHomePath(rawPath: string): string {
-  return rawPath.replace(/^\/Users\/[^/]+/, "~");
-}
-
-function basenameOf(rawPath: string): string {
-  return rawPath.split("/").filter(Boolean).pop() ?? rawPath;
-}
-
-function normalizeMacPath(rawPath: string): string {
-  return rawPath.replace(/\/+$/, "").toLowerCase();
+interface RenderedAppRowRefs {
+  appId: string;
+  sizeSlot: HTMLElement;
+  dustFill: HTMLElement | null;
+  leftoverMetaEl: HTMLElement;
+  appBundleSizeEl: HTMLElement | null;
+  leftoverSizeEls: Map<string, HTMLElement>;
+  trashBtn: HTMLButtonElement | null;
+  trashBtnLabel: Text | null;
 }
 
 function formatVersionPill(rawVersion: string): string {
@@ -121,11 +100,44 @@ function formatVersionPill(rawVersion: string): string {
   return trimmed.startsWith("v") || trimmed.startsWith("V") ? trimmed : `v${trimmed}`;
 }
 
+function createSizePendingPill(label: string): HTMLElement {
+  const pill = el("span", "uninstaller-size-pending");
+  pill.setAttribute("aria-label", label);
+  pill.title = label;
+  return pill;
+}
+
+function createAppIconSlot(app: InstalledAppEntry): HTMLElement {
+  const slot = el("span", "app-icon-slot");
+  slot.setAttribute("aria-hidden", "true");
+
+  const showFallback = (): void => {
+    slot.classList.add("is-fallback");
+    slot.replaceChildren(icon(AppWindow, 15));
+  };
+
+  if (!app.iconId) {
+    showFallback();
+    return slot;
+  }
+
+  const img = el("img", "app-icon-img");
+  img.src = `appicon://localhost/${encodeURIComponent(app.iconId)}`;
+  img.alt = "";
+  img.loading = "lazy";
+  img.addEventListener("error", () => {
+    showFallback();
+  });
+  slot.append(img);
+  return slot;
+}
+
 export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerPanelController {
   const panelState: UninstallerPanelState = {
     apps: [],
     loaded: false,
     loading: false,
+    streaming: false,
     error: null,
     mutating: false,
     searchQuery: "",
@@ -137,17 +149,19 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
 
   let shell: UninstallerShell | null = null;
   let savedScrollTop = 0;
+  let streamGen = 0;
+  let renderedRowRefs = new Map<string, RenderedAppRowRefs>();
 
   function isBusy(): boolean {
     return panelState.mutating;
   }
 
   function isLoading(): boolean {
-    return panelState.loading;
+    return panelState.loading || panelState.streaming;
   }
 
   function isActionDisabled(): boolean {
-    return deps.isGlobalBusy() || panelState.mutating || panelState.loading;
+    return deps.isGlobalBusy() || panelState.mutating;
   }
 
   function clearPendingConfirmSafe(): void {
@@ -198,31 +212,276 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
     return set;
   }
 
+  function computeSelectedTotalBytes(app: InstalledAppEntry): number {
+    const selectedSet = getSelectedSet(app);
+    let total = app.appSizeBytes;
+    for (const leftover of app.leftovers) {
+      if (selectedSet.has(leftover.id)) {
+        total += leftover.sizeBytes;
+      }
+    }
+    return total;
+  }
+
+  function formatLeftoverMeta(app: InstalledAppEntry, lang: AppLanguage): string {
+    const uCopy = getCopy(lang).uninstaller;
+    if (app.leftovers.length === 0) {
+      return uCopy.appOnly;
+    }
+    if (app.sizesPending) {
+      return uCopy.leftoversCountOnly(app.leftovers.length);
+    }
+    return uCopy.leftoversSummary(
+      app.leftovers.length,
+      formatBytes(app.leftoversSizeBytes, lang),
+    );
+  }
+
+  function updateSummaryStripInPlace(): void {
+    if (!shell) {
+      return;
+    }
+    const visibleApps = getFilteredAndSortedApps();
+    if (visibleApps.length === 0) {
+      shell.summaryStrip.hidden = true;
+      return;
+    }
+    const lang = deps.getLanguage();
+    const uCopy = getCopy(lang).uninstaller;
+    const visibleTotalBytes = visibleApps.reduce((sum, a) => sum + a.totalSizeBytes, 0);
+    const anyPending = visibleApps.some((a) => a.sizesPending);
+    const sizeText =
+      anyPending && visibleTotalBytes === 0
+        ? uCopy.calculatingSize
+        : formatBytes(visibleTotalBytes, lang);
+
+    const existingSpan = shell.summaryStrip.firstElementChild;
+    const nextText = uCopy.summaryLine(visibleApps.length, sizeText);
+    if (existingSpan) {
+      existingSpan.textContent = nextText;
+    } else {
+      shell.summaryStrip.replaceChildren(el("span", "muted tabular", nextText));
+    }
+    shell.summaryStrip.hidden = false;
+  }
+
+  function patchRowSizesInPlace(
+    app: InstalledAppEntry,
+    refs: RenderedAppRowRefs,
+    lang: AppLanguage,
+    disabled: boolean,
+  ): void {
+    const uCopy = getCopy(lang).uninstaller;
+
+    if (!app.sizesPending) {
+      refs.sizeSlot.replaceChildren(
+        document.createTextNode(formatBytes(app.totalSizeBytes, lang)),
+      );
+      if (refs.appBundleSizeEl) {
+        refs.appBundleSizeEl.replaceChildren(
+          document.createTextNode(formatBytes(app.appSizeBytes, lang)),
+        );
+      }
+      for (const leftover of app.leftovers) {
+        const lSizeEl = refs.leftoverSizeEls.get(leftover.id);
+        if (lSizeEl) {
+          lSizeEl.replaceChildren(
+            document.createTextNode(formatBytes(leftover.sizeBytes, lang)),
+          );
+        }
+      }
+    }
+
+    refs.leftoverMetaEl.textContent = formatLeftoverMeta(app, lang);
+
+    if (refs.trashBtnLabel) {
+      const totalSelected = computeSelectedTotalBytes(app);
+      refs.trashBtnLabel.data = app.sizesPending
+        ? uCopy.moveToTrashWithSize(uCopy.calculatingSize)
+        : uCopy.moveToTrashWithSize(formatBytes(totalSelected, lang));
+    }
+    if (refs.trashBtn) {
+      refs.trashBtn.disabled = disabled || app.sizesPending;
+    }
+  }
+
+  function recomputeRenderedDustBars(appById: Map<string, InstalledAppEntry>): void {
+    let maxBytes = 1;
+    for (const appId of renderedRowRefs.keys()) {
+      const app = appById.get(appId);
+      if (app && app.totalSizeBytes > maxBytes) {
+        maxBytes = app.totalSizeBytes;
+      }
+    }
+    for (const [appId, refs] of renderedRowRefs.entries()) {
+      const app = appById.get(appId);
+      if (!app || !refs.dustFill) {
+        continue;
+      }
+      const bytes = app.sizesPending ? 0 : app.totalSizeBytes;
+      const pct = bytes > 0 ? Math.max(2, Math.min(100, (bytes / maxBytes) * 100)) : 0;
+      refs.dustFill.style.setProperty("--bar-pct", `${pct.toFixed(1)}%`);
+    }
+  }
+
+  function patchAllRenderedRowsInPlace(): void {
+    if (!deps.isVisible() || !shell) {
+      return;
+    }
+    const appById = new Map(panelState.apps.map((a) => [a.id, a]));
+    const lang = deps.getLanguage();
+    const disabled = isActionDisabled();
+
+    for (const [appId, refs] of renderedRowRefs.entries()) {
+      const app = appById.get(appId);
+      if (!app) {
+        continue;
+      }
+      patchRowSizesInPlace(app, refs, lang, disabled);
+    }
+
+    recomputeRenderedDustBars(appById);
+    updateSummaryStripInPlace();
+  }
+
+  function applySizeUpdatesInPlace(updates: AppSizeUpdate[]): void {
+    if (updates.length === 0) {
+      return;
+    }
+    const appById = new Map(panelState.apps.map((a) => [a.id, a]));
+    const updatedIds: string[] = [];
+
+    for (const update of updates) {
+      const app = appById.get(update.id);
+      if (!app) {
+        continue;
+      }
+      app.appSizeBytes = update.appSizeBytes;
+      app.leftoversSizeBytes = update.leftoversSizeBytes;
+      app.totalSizeBytes = update.totalSizeBytes;
+      app.sizesPending = false;
+
+      const sizeByLeftoverId = new Map(
+        update.leftoverSizes.map((entry) => [entry.id, entry.sizeBytes]),
+      );
+      for (const leftover of app.leftovers) {
+        const nextSize = sizeByLeftoverId.get(leftover.id);
+        if (nextSize !== undefined) {
+          leftover.sizeBytes = nextSize;
+        }
+      }
+      app.leftovers.sort(
+        (a, b) =>
+          b.sizeBytes - a.sizeBytes || a.name.localeCompare(b.name) || a.path.localeCompare(b.path),
+      );
+      updatedIds.push(app.id);
+    }
+
+    if (!deps.isVisible() || !shell) {
+      return;
+    }
+
+    const lang = deps.getLanguage();
+    const disabled = isActionDisabled();
+
+    for (const appId of updatedIds) {
+      const app = appById.get(appId);
+      const refs = renderedRowRefs.get(appId);
+      if (!app || !refs) {
+        continue;
+      }
+      patchRowSizesInPlace(app, refs, lang, disabled);
+    }
+
+    recomputeRenderedDustBars(appById);
+    updateSummaryStripInPlace();
+  }
+
   async function loadApps(force = false): Promise<void> {
-    if (panelState.loading || panelState.mutating || (!force && panelState.loaded)) {
+    if (panelState.loading || panelState.streaming || panelState.mutating || (!force && panelState.loaded)) {
       return;
     }
     if (force) {
       clearPendingConfirmSafe();
       panelState.rowErrors.clear();
     }
+
+    streamGen += 1;
+    const activeGen = streamGen;
     panelState.loading = true;
+    panelState.streaming = true;
     panelState.error = null;
     notify();
 
+    const channel = new Channel<UninstallerEvent>();
+    channel.onmessage = (msg) => {
+      if (activeGen !== streamGen) {
+        return;
+      }
+      if (msg.event === "appsDiscovered") {
+        panelState.apps = msg.data.apps;
+        panelState.loaded = true;
+        panelState.loading = false;
+        initLeftoverSelections(msg.data.apps);
+        notify();
+      } else if (msg.event === "sizesUpdated") {
+        applySizeUpdatesInPlace(msg.data.updates);
+      } else if (msg.event === "finished") {
+        for (const app of panelState.apps) {
+          app.sizesPending = false;
+        }
+        panelState.streaming = false;
+        panelState.loading = false;
+        deps.onStateChange();
+        if (deps.isVisible()) {
+          if (panelState.sortBy === "largest" && panelState.expandedAppIds.size === 0) {
+            renderList();
+          } else {
+            patchAllRenderedRowsInPlace();
+          }
+        }
+      }
+    };
+
     try {
-      const apps = await invoke<InstalledAppEntry[]>("list_installed_apps");
-      panelState.apps = apps;
-      panelState.loaded = true;
-      initLeftoverSelections(apps);
+      const finalApps = await invoke<InstalledAppEntry[]>("stream_installed_apps", {
+        onEvent: channel,
+      });
+      if (activeGen !== streamGen) {
+        return;
+      }
+      if (!panelState.loaded) {
+        panelState.apps = finalApps;
+        panelState.loaded = true;
+        initLeftoverSelections(finalApps);
+      }
     } catch (err) {
+      if (activeGen !== streamGen) {
+        return;
+      }
       panelState.error = String(err);
-      if (force) {
+      for (const app of panelState.apps) {
+        app.sizesPending = false;
+      }
+      if (force || panelState.loaded) {
         deps.showToast(getCopy(deps.getLanguage()).uninstaller.loadError(String(err)));
       }
     } finally {
-      panelState.loading = false;
-      notify();
+      if (activeGen === streamGen) {
+        for (const app of panelState.apps) {
+          app.sizesPending = false;
+        }
+        panelState.loading = false;
+        panelState.streaming = false;
+        deps.onStateChange();
+        if (deps.isVisible()) {
+          if (!panelState.loaded || panelState.error) {
+            render();
+          } else {
+            patchAllRenderedRowsInPlace();
+          }
+        }
+      }
     }
   }
 
@@ -345,63 +604,32 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
     }
 
     const controls = el("div", "uninstaller-controls");
-    const searchRow = el("div", "items-search-row");
-
-    const searchWrap = el("div", "search-input-wrap");
-    const searchIconWrap = el("span", "search-input-icon");
-    searchIconWrap.append(icon(Search, 12));
-
-    const searchInput = el("input", "search-input");
-    searchInput.id = "uninstaller-search-input";
-    searchInput.type = "search";
-    searchInput.autocomplete = "off";
-    searchInput.spellcheck = false;
-
-    const searchClearBtn = el("button", "search-clear-btn");
-    searchClearBtn.type = "button";
-    searchClearBtn.hidden = true;
-    searchClearBtn.append(icon(X, 11));
-
-    searchInput.addEventListener("input", () => {
-      panelState.searchQuery = searchInput.value;
-      searchClearBtn.hidden = panelState.searchQuery.length === 0;
-      clearPendingConfirmSafe();
-      renderList();
+    const searchBar = createSearchSortBar<AppSort>({
+      searchInputId: "uninstaller-search-input",
+      sortSelectId: "uninstaller-sort-select",
+      debounceMs: 120,
+      onSearchChange: (query) => {
+        panelState.searchQuery = query;
+        clearPendingConfirmSafe();
+        renderList();
+      },
+      onSortChange: (value) => {
+        panelState.sortBy = value;
+        clearPendingConfirmSafe();
+        renderList();
+      },
     });
-
-    searchClearBtn.addEventListener("click", () => {
-      panelState.searchQuery = "";
-      searchInput.value = "";
-      searchClearBtn.hidden = true;
-      clearPendingConfirmSafe();
-      renderList();
-      searchInput.focus();
-    });
-
-    searchWrap.append(searchIconWrap, searchInput, searchClearBtn);
-
-    const sortSelect = el("select", "select select-sort");
-    sortSelect.id = "uninstaller-sort-select";
-    sortSelect.addEventListener("change", () => {
-      panelState.sortBy = sortSelect.value as AppSort;
-      clearPendingConfirmSafe();
-      renderList();
-    });
-
-    searchRow.append(searchWrap, sortSelect);
 
     const summaryStrip = el("div", "dev-summary-strip");
     summaryStrip.hidden = true;
 
-    controls.append(searchRow, summaryStrip);
+    controls.append(searchBar.row, summaryStrip);
 
     const listHost = el("div", "uninstaller-list-host");
 
     shell = {
       controls,
-      searchInput,
-      searchClearBtn,
-      sortSelect,
+      searchBar,
       summaryStrip,
       listHost,
     };
@@ -412,35 +640,18 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
     const activeShell = ensureShell();
     const copy = getCopy(deps.getLanguage()).uninstaller;
 
-    activeShell.searchInput.placeholder = copy.searchPlaceholder;
-    activeShell.searchInput.setAttribute("aria-label", copy.searchAria);
-    if (activeShell.searchInput.value !== panelState.searchQuery) {
-      activeShell.searchInput.value = panelState.searchQuery;
-    }
-    activeShell.searchClearBtn.hidden = panelState.searchQuery.length === 0;
-    activeShell.searchClearBtn.setAttribute("aria-label", copy.clearSearchAria);
-    activeShell.searchClearBtn.title = copy.clearSearchAria;
-
-    activeShell.sortSelect.setAttribute("aria-label", copy.sortAria);
-    const sortOptions: Array<{ value: AppSort; label: string }> = [
-      { value: "largest", label: copy.sortLargest },
-      { value: "name", label: copy.sortName },
-    ];
-    if (activeShell.sortSelect.options.length !== sortOptions.length) {
-      activeShell.sortSelect.replaceChildren();
-      for (const opt of sortOptions) {
-        const optEl = el("option", undefined, opt.label);
-        optEl.value = opt.value;
-        activeShell.sortSelect.append(optEl);
-      }
-    } else {
-      sortOptions.forEach((opt, idx) => {
-        const optEl = activeShell.sortSelect.options[idx];
-        optEl.value = opt.value;
-        optEl.textContent = opt.label;
-      });
-    }
-    activeShell.sortSelect.value = panelState.sortBy;
+    activeShell.searchBar.sync({
+      query: panelState.searchQuery,
+      placeholder: copy.searchPlaceholder,
+      searchAria: copy.searchAria,
+      clearAria: copy.clearSearchAria,
+      sortValue: panelState.sortBy,
+      sortAria: copy.sortAria,
+      sortOptions: [
+        { value: "largest", label: copy.sortLargest },
+        { value: "name", label: copy.sortName },
+      ],
+    });
   }
 
   function getFilteredAndSortedApps(): InstalledAppEntry[] {
@@ -457,7 +668,10 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
 
     filtered.sort((a, b) => {
       if (panelState.sortBy === "name") {
-        return a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) || b.totalSizeBytes - a.totalSizeBytes;
+        return (
+          a.name.localeCompare(b.name, undefined, { sensitivity: "base" }) ||
+          b.totalSizeBytes - a.totalSizeBytes
+        );
       }
       return (
         b.totalSizeBytes - a.totalSizeBytes ||
@@ -466,14 +680,6 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
     });
 
     return filtered;
-  }
-
-  function renderLoadingCard(text: string): HTMLElement {
-    const card = el("div", "empty-state dev-loading-state");
-    const spinner = el("span", "dev-spinner");
-    spinner.append(icon(RefreshCw, 20));
-    card.append(spinner, el("p", "muted", text));
-    return card;
   }
 
   function renderList(): void {
@@ -496,80 +702,60 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
       savedScrollTop = currentList.scrollTop;
     }
 
+    renderedRowRefs = new Map<string, RenderedAppRowRefs>();
     shell.listHost.replaceChildren();
 
     if (panelState.loading && !panelState.loaded) {
       shell.summaryStrip.hidden = true;
-      shell.listHost.append(renderLoadingCard(uCopy.loading));
+      const skeleton = createSkeletonList(5, true);
+      skeleton.setAttribute("aria-label", uCopy.loading);
+      shell.listHost.append(skeleton);
       return;
     }
 
     if (panelState.error && !panelState.loaded) {
       shell.summaryStrip.hidden = true;
-      const errCard = el("div", "empty-state");
-      errCard.append(
-        icon(PackageX, 22),
-        el("p", "inline-error", uCopy.loadError(panelState.error)),
-      );
       const retryBtn = el("button", "btn btn-secondary btn-xs", uCopy.retry);
       retryBtn.type = "button";
       retryBtn.disabled = panelState.loading;
       retryBtn.addEventListener("click", () => {
         void loadApps(true);
       });
-      errCard.append(retryBtn);
-      shell.listHost.append(errCard);
+      shell.listHost.append(
+        createEmptyState(
+          PackageX,
+          uCopy.title,
+          uCopy.loadError(panelState.error),
+          retryBtn,
+          "warn",
+        ),
+      );
       return;
     }
 
     if (panelState.apps.length === 0) {
       shell.summaryStrip.hidden = true;
-      const empty = el("div", "empty-state");
-      empty.append(
-        icon(CheckCircle2, 22),
-        el("h2", "section-heading", uCopy.emptyTitle),
-        el("p", "muted", uCopy.emptyDesc),
+      shell.listHost.append(
+        createEmptyState(CheckCircle2, uCopy.emptyTitle, uCopy.emptyDesc, undefined, "ok"),
       );
-      shell.listHost.append(empty);
       return;
     }
 
     const visibleApps = getFilteredAndSortedApps();
-
-    const visibleTotalBytes = visibleApps.reduce((sum, a) => sum + a.totalSizeBytes, 0);
-    shell.summaryStrip.replaceChildren(
-      el(
-        "span",
-        "muted tabular",
-        uCopy.summaryLine(
-          visibleApps.length,
-          formatBytes(visibleTotalBytes, lang),
-        ),
-      ),
-    );
-    shell.summaryStrip.hidden = visibleApps.length === 0;
+    updateSummaryStripInPlace();
 
     if (visibleApps.length === 0) {
-      const empty = el("div", "empty-state");
-      empty.append(
-        el("h2", "section-heading", uCopy.searchEmptyTitle),
-        el("p", "muted", uCopy.searchEmptyDesc),
-      );
+      let resetBtn: HTMLButtonElement | undefined;
       if (panelState.searchQuery.trim().length > 0) {
-        const resetBtn = el("button", "btn btn-secondary btn-xs", uCopy.resetSearch);
+        resetBtn = el("button", "btn btn-secondary btn-xs", uCopy.resetSearch);
         resetBtn.type = "button";
         resetBtn.addEventListener("click", () => {
-          panelState.searchQuery = "";
-          if (shell) {
-            shell.searchInput.value = "";
-            shell.searchClearBtn.hidden = true;
-          }
-          clearPendingConfirmSafe();
-          renderList();
+          shell?.searchBar.clearSearch(false);
         });
-        empty.append(resetBtn);
       }
-      shell.listHost.append(empty);
+      shell.listHost.append(
+        createEmptyState(Search, uCopy.searchEmptyTitle, uCopy.searchEmptyDesc, resetBtn),
+      );
       return;
     }
 
@@ -597,6 +783,10 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
         renderList();
       });
 
+      const rowHeader = el("div", "uninstaller-row-header");
+      const iconSlot = createAppIconSlot(app);
+      const rowContent = el("div", "uninstaller-row-content");
+
       const top = el("div", "item-top");
       const titleGroup = el("div", "item-title-group");
       const nameEl = el("span", "item-name", app.name);
@@ -617,34 +807,48 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
       }
 
       const rightTop = el("div", "uninstaller-right");
-      rightTop.append(
-        el("span", "item-size", formatBytes(app.totalSizeBytes, lang)),
-      );
+      const sizeSlot = el("span", "item-size");
+      if (app.sizesPending) {
+        sizeSlot.append(createSizePendingPill(uCopy.calculatingSize));
+      } else {
+        sizeSlot.textContent = formatBytes(app.totalSizeBytes, lang);
+      }
+      rightTop.append(sizeSlot);
+
       const chev = el("span", "uninstaller-chevron");
       chev.append(icon(isExpanded ? ChevronDown : ChevronRight, 12));
       rightTop.append(chev);
 
       top.append(titleGroup, rightTop);
 
-      const dustBar = createDustBar(app.totalSizeBytes, maxAppBytes, "accent");
+      const dustBar = createDustBar(
+        app.sizesPending ? 0 : app.totalSizeBytes,
+        maxAppBytes,
+        "accent",
+      );
+      const dustFill = dustBar.querySelector<HTMLElement>(".dust-bar-fill");
 
       const metaRow = el("div", "uninstaller-meta-row");
       const bundleLabel = app.bundleId ?? shortenHomePath(app.appPath);
       const bundleEl = el("span", "uninstaller-bundle-id", bundleLabel);
       bundleEl.title = app.bundleId ?? app.appPath;
 
-      const leftoverSummaryText =
-        app.leftovers.length > 0
-          ? uCopy.leftoversSummary(
-              app.leftovers.length,
-              formatBytes(app.leftoversSizeBytes, lang),
-            )
-          : uCopy.appOnly;
-      const leftoverMetaEl = el("span", "uninstaller-leftover-meta tabular", leftoverSummaryText);
+      const leftoverMetaEl = el(
+        "span",
+        "uninstaller-leftover-meta tabular",
+        formatLeftoverMeta(app, lang),
+      );
       metaRow.append(bundleEl, leftoverMetaEl);
 
-      headerBtn.append(top, dustBar, metaRow);
+      rowContent.append(top, dustBar, metaRow);
+      rowHeader.append(iconSlot, rowContent);
+      headerBtn.append(rowHeader);
       row.append(headerBtn);
+
+      let appBundleSizeEl: HTMLElement | null = null;
+      const leftoverSizeEls = new Map<string, HTMLElement>();
+      let trashBtn: HTMLButtonElement | null = null;
+      let trashBtnLabel: Text | null = null;
 
       if (isExpanded) {
         const selectedSet = getSelectedSet(app);
@@ -665,12 +869,17 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
         appLabelWrap.append(lockedCb, appKindBadge, appBundleName);
 
         const appRight = el("div", "uninstaller-entry-right");
-        appRight.append(
-          el("span", "uninstaller-entry-size tabular", formatBytes(app.appSizeBytes, lang)),
-        );
+        appBundleSizeEl = el("span", "uninstaller-entry-size tabular");
+        if (app.sizesPending) {
+          appBundleSizeEl.append(createSizePendingPill(uCopy.calculatingSize));
+        } else {
+          appBundleSizeEl.textContent = formatBytes(app.appSizeBytes, lang);
+        }
+        appRight.append(appBundleSizeEl);
+
         const revealAppBtn = el("button", "btn btn-ghost btn-icon-xs");
         revealAppBtn.type = "button";
-        revealAppBtn.disabled = panelState.mutating || deps.isGlobalBusy();
+        revealAppBtn.disabled = disabled;
         revealAppBtn.setAttribute("aria-label", copy.items.revealInFinder);
         revealAppBtn.title = copy.items.revealInFinder;
         revealAppBtn.append(icon(FolderOpen, 11));
@@ -680,6 +889,14 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
         appRight.append(revealAppBtn);
         appRow.append(appLabelWrap, appRight);
         details.append(appRow);
+
+        // Prepare footer label node first so checkbox handlers can update it in place.
+        const selectedTotalBytes = computeSelectedTotalBytes(app);
+        trashBtnLabel = document.createTextNode(
+          app.sizesPending
+            ? uCopy.moveToTrashWithSize(uCopy.calculatingSize)
+            : uCopy.moveToTrashWithSize(formatBytes(selectedTotalBytes, lang)),
+        );
 
         // Leftover rows
         if (app.leftovers.length === 0) {
@@ -702,7 +919,14 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
                 selectedSet.delete(leftover.id);
               }
               clearPendingConfirmSafe();
-              renderList();
+              if (trashBtnLabel) {
+                const activeLang = deps.getLanguage();
+                const activeCopy = getCopy(activeLang).uninstaller;
+                const nextTotal = computeSelectedTotalBytes(app);
+                trashBtnLabel.data = app.sizesPending
+                  ? activeCopy.moveToTrashWithSize(activeCopy.calculatingSize)
+                  : activeCopy.moveToTrashWithSize(formatBytes(nextTotal, activeLang));
+              }
             });
 
             const kindLabel = uCopy.kindLabels[leftover.kind] ?? leftover.kind;
@@ -712,13 +936,18 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
             lLabelWrap.append(cb, kindBadge, lName);
 
             const lRight = el("div", "uninstaller-entry-right");
-            lRight.append(
-              el("span", "uninstaller-entry-size tabular", formatBytes(leftover.sizeBytes, lang)),
-            );
+            const lSizeEl = el("span", "uninstaller-entry-size tabular");
+            if (app.sizesPending) {
+              lSizeEl.append(createSizePendingPill(uCopy.calculatingSize));
+            } else {
+              lSizeEl.textContent = formatBytes(leftover.sizeBytes, lang);
+            }
+            leftoverSizeEls.set(leftover.id, lSizeEl);
+            lRight.append(lSizeEl);
 
             const revealLeftoverBtn = el("button", "btn btn-ghost btn-icon-xs");
             revealLeftoverBtn.type = "button";
-            revealLeftoverBtn.disabled = panelState.mutating || deps.isGlobalBusy();
+            revealLeftoverBtn.disabled = disabled;
             revealLeftoverBtn.setAttribute("aria-label", copy.items.revealInFinder);
             revealLeftoverBtn.title = copy.items.revealInFinder;
             revealLeftoverBtn.append(icon(FolderOpen, 11));
@@ -750,23 +979,16 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
           details.append(errBox);
         }
 
-        // Footer action button
-        const selectedLeftovers = app.leftovers.filter((l) => selectedSet.has(l.id));
-        const selectedTotalBytes =
-          app.appSizeBytes + selectedLeftovers.reduce((sum, l) => sum + l.sizeBytes, 0);
-
         const footer = el("div", "uninstaller-card-footer");
-        const trashBtn = el("button", "btn btn-danger btn-xs tabular");
+        trashBtn = el("button", "btn btn-danger btn-xs tabular");
         trashBtn.type = "button";
         trashBtn.dataset.focusId = `trash:${app.id}`;
-        trashBtn.disabled = disabled;
-        trashBtn.append(
-          icon(Trash2, 11),
-          document.createTextNode(
-            uCopy.moveToTrashWithSize(formatBytes(selectedTotalBytes, lang)),
-          ),
-        );
+        trashBtn.disabled = disabled || app.sizesPending;
+        trashBtn.append(icon(Trash2, 11), trashBtnLabel);
         trashBtn.addEventListener("click", () => {
+          if (app.sizesPending) {
+            return;
+          }
           const snapshotLeftovers = app.leftovers.filter((l) => selectedSet.has(l.id));
           const snapshotBytes =
             app.appSizeBytes + snapshotLeftovers.reduce((sum, l) => sum + l.sizeBytes, 0);
@@ -791,6 +1013,17 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
 
         row.append(details);
       }
+
+      renderedRowRefs.set(app.id, {
+        appId: app.id,
+        sizeSlot,
+        dustFill,
+        leftoverMetaEl,
+        appBundleSizeEl,
+        leftoverSizeEls,
+        trashBtn,
+        trashBtnLabel,
+      });
 
       list.append(row);
     }
@@ -834,11 +1067,7 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
   }
 
   function focusSearch(): void {
-    const input = shell?.searchInput;
-    if (input) {
-      input.focus();
-      input.select();
-    }
+    shell?.searchBar.focusSearch();
   }
 
   function handleSearchEscape(): boolean {
@@ -846,14 +1075,10 @@ export function createUninstallerPanel(deps: UninstallerPanelDeps): UninstallerP
     if (
       shell &&
       activeEl instanceof HTMLInputElement &&
-      activeEl === shell.searchInput &&
-      panelState.searchQuery.length > 0
+      activeEl === shell.searchBar.searchInput &&
+      (panelState.searchQuery.length > 0 || activeEl.value.length > 0)
     ) {
-      panelState.searchQuery = "";
-      shell.searchInput.value = "";
-      shell.searchClearBtn.hidden = true;
-      clearPendingConfirmSafe();
-      renderList();
+      shell.searchBar.clearSearch(false);
       return true;
     }
     return false;

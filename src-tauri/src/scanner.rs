@@ -6,15 +6,15 @@ use std::fs;
 use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime};
 
 use jwalk::{Parallelism, WalkDir, WalkDirGeneric};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use sysinfo::Disks;
 
 use crate::ai::{AppLanguage, ScanProfile};
+pub(crate) use crate::disk_health::{read_disk_health, DiskHealth};
 use crate::orphans::InstalledAppsIndex;
 use crate::rules::{
     classify_subpath_localized, has_unsafe_raw_path_syntax, normalize_path,
@@ -54,16 +54,6 @@ const FAST_DIRECT_TARGET_SUFFIXES: &[&str] = &[
     ".gradle/caches",
     ".m2/repository",
 ];
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct DiskHealth {
-    pub volume_name: String,
-    pub total_bytes: u64,
-    pub available_bytes: u64,
-    pub used_bytes: u64,
-    pub used_percent: u8,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -168,45 +158,61 @@ pub(crate) struct RawScanOutput {
     pub hardlink_saved_bytes: u64,
 }
 
-#[derive(Default)]
-struct HardlinkTracker {
-    #[cfg(unix)]
-    seen: Mutex<HashSet<(u64, u64)>>,
-    dedup_count: AtomicU64,
-    saved_bytes: AtomicU64,
+#[cfg(unix)]
+struct FirstSeenHardlink {
+    key: (u64, u64),
+    bucket: PathBuf,
+    file_path: PathBuf,
+    size: u64,
 }
 
-impl HardlinkTracker {
+#[derive(Default)]
+struct LocalHardlinkTracker {
     #[cfg(unix)]
-    fn record_or_skip(&self, meta: &fs::Metadata, size: u64) -> bool {
+    seen: HashSet<(u64, u64)>,
+    #[cfg(unix)]
+    first_seen: Vec<FirstSeenHardlink>,
+    dedup_count: u64,
+    saved_bytes: u64,
+}
+
+impl LocalHardlinkTracker {
+    #[cfg(unix)]
+    fn record_or_skip(
+        &mut self,
+        meta: &fs::Metadata,
+        bucket: &Path,
+        file_path: &Path,
+        size: u64,
+    ) -> bool {
         use std::os::unix::fs::MetadataExt;
         if meta.nlink() <= 1 {
             return true;
         }
         let key = (meta.dev(), meta.ino());
-        let inserted = self
-            .seen
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(key);
-        if !inserted {
-            self.dedup_count.fetch_add(1, Ordering::Relaxed);
-            self.saved_bytes.fetch_add(size, Ordering::Relaxed);
+        if !self.seen.insert(key) {
+            self.dedup_count = self.dedup_count.saturating_add(1);
+            self.saved_bytes = self.saved_bytes.saturating_add(size);
             return false;
         }
+        self.first_seen.push(FirstSeenHardlink {
+            key,
+            bucket: bucket.to_path_buf(),
+            file_path: file_path.to_path_buf(),
+            size,
+        });
         true
     }
 
     #[cfg(not(unix))]
-    fn record_or_skip(&self, _meta: &fs::Metadata, _size: u64) -> bool {
+    fn record_or_skip(
+        &mut self,
+        _meta: &fs::Metadata,
+        _bucket: &Path,
+        _file_path: &Path,
+        _size: u64,
+    ) -> bool {
         true
-    }
-
-    fn stats(&self) -> (u64, u64) {
-        (
-            self.dedup_count.load(Ordering::Relaxed),
-            self.saved_bytes.load(Ordering::Relaxed),
-        )
     }
 }
 #[derive(Default)]
@@ -281,6 +287,61 @@ impl DirStats {
         let entry = self.extensions.entry(key).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(size_bytes);
         entry.1 = entry.1.saturating_add(1);
+    }
+
+    #[cfg(unix)]
+    fn subtract_extension(&mut self, file_path: &Path, size_bytes: u64) {
+        let Some(ext) = file_path.extension().and_then(|e| e.to_str()) else {
+            return;
+        };
+        if ext.is_empty() || ext.len() > 16 {
+            return;
+        }
+        let key = format!(".{}", ext.to_lowercase());
+        let remove = if let Some(entry) = self.extensions.get_mut(&key) {
+            entry.0 = entry.0.saturating_sub(size_bytes);
+            entry.1 = entry.1.saturating_sub(1);
+            entry.0 == 0 && entry.1 == 0
+        } else {
+            false
+        };
+        if remove {
+            self.extensions.remove(&key);
+        }
+    }
+
+    #[cfg(unix)]
+    fn subtract_file(&mut self, bucket: &Path, file_path: &Path, size_bytes: u64) {
+        self.size_bytes = self.size_bytes.saturating_sub(size_bytes);
+        self.file_count = self.file_count.saturating_sub(1);
+        self.subtract_extension(file_path, size_bytes);
+
+        let Ok(rel) = file_path.strip_prefix(bucket) else {
+            return;
+        };
+        let mut comps = rel.components().filter_map(|c| match c {
+            Component::Normal(part) => Some(part),
+            _ => None,
+        });
+        let Some(first) = comps.next() else {
+            return;
+        };
+        let second = comps.next();
+
+        if let Some(d1) = self.depth1.get_mut(first) {
+            d1.size_bytes = d1.size_bytes.saturating_sub(size_bytes);
+            d1.file_count = d1.file_count.saturating_sub(1);
+        }
+        if let Some(second_part) = second {
+            if let Some(d2) = self
+                .depth2
+                .get_mut(first)
+                .and_then(|map| map.get_mut(second_part))
+            {
+                d2.size_bytes = d2.size_bytes.saturating_sub(size_bytes);
+                d2.file_count = d2.file_count.saturating_sub(1);
+            }
+        }
     }
 
     fn record_file(
@@ -366,63 +427,6 @@ impl DirStats {
     }
 }
 
-#[must_use]
-pub(crate) fn read_disk_health() -> DiskHealth {
-    let disks = Disks::new_with_refreshed_list();
-    let chosen = disks
-        .iter()
-        .find(|disk| disk.mount_point() == Path::new("/System/Volumes/Data"))
-        .or_else(|| {
-            disks
-                .iter()
-                .find(|disk| disk.mount_point() == Path::new("/"))
-        })
-        .or_else(|| disks.iter().find(|disk| disk.total_space() > 0));
-
-    let Some(disk) = chosen else {
-        return DiskHealth {
-            volume_name: "Macintosh HD".to_string(),
-            total_bytes: 0,
-            available_bytes: 0,
-            used_bytes: 0,
-            used_percent: 0,
-        };
-    };
-
-    let raw_name = disk.name().to_string_lossy();
-    let volume_name = if raw_name.trim().is_empty() || raw_name == "Data" {
-        "Macintosh HD".to_string()
-    } else {
-        raw_name.into_owned()
-    };
-
-    let total_bytes = disk.total_space();
-    let available_bytes = disk.available_space();
-    let used_bytes = total_bytes.saturating_sub(available_bytes);
-    let used_percent = if total_bytes == 0 {
-        0
-    } else {
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            clippy::cast_precision_loss,
-            reason = "percentage is clamped to 0.0..=100.0 before u8 cast"
-        )]
-        let pct = ((used_bytes as f64 / total_bytes as f64) * 100.0)
-            .round()
-            .clamp(0.0, 100.0) as u8;
-        pct
-    };
-
-    DiskHealth {
-        volume_name,
-        total_bytes,
-        available_bytes,
-        used_bytes,
-        used_percent,
-    }
-}
-
 pub(crate) fn scan_roots_for_profile(home_dir: &Path, profile: ScanProfile) -> Vec<PathBuf> {
     let suffixes = match profile {
         ScanProfile::Fast => FAST_SCAN_ROOT_SUFFIXES,
@@ -459,6 +463,20 @@ fn is_ignored_path(candidate: &Path, ignored_paths: &[PathBuf]) -> bool {
     ignored_paths
         .iter()
         .any(|ignored| path_starts_with_platform(candidate, ignored))
+}
+
+fn deduplicate_nested_paths(mut paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    paths.sort_by_key(|path| path.components().count());
+    let mut deduped: Vec<PathBuf> = Vec::with_capacity(paths.len());
+    for path in paths {
+        if !deduped
+            .iter()
+            .any(|existing| path_starts_with_platform(&path, existing))
+        {
+            deduped.push(path);
+        }
+    }
+    deduped
 }
 
 #[cfg(test)]
@@ -547,28 +565,32 @@ pub(crate) fn scan_roots_and_direct_localized(
             .collect::<Vec<_>>(),
     );
 
-    let active_roots: Vec<PathBuf> = roots
-        .iter()
-        .map(|root| normalize_path(root))
-        .filter(|root| {
-            fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir())
-                && !engine.is_protected_path(root)
-                && !is_ignored_path(root, &normalized_ignored)
-        })
-        .collect();
+    let active_roots = deduplicate_nested_paths(
+        roots
+            .iter()
+            .map(|root| normalize_path(root))
+            .filter(|root| {
+                fs::symlink_metadata(root).is_ok_and(|meta| meta.file_type().is_dir())
+                    && !engine.is_protected_path(root)
+                    && !is_ignored_path(root, &normalized_ignored)
+            })
+            .collect(),
+    );
 
-    let active_direct: Vec<PathBuf> = direct_targets
-        .iter()
-        .map(|target| normalize_path(target))
-        .filter(|target| {
-            fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_dir())
-                && !engine.is_protected_path(target)
-                && !is_ignored_path(target, &normalized_ignored)
-                && !active_roots
-                    .iter()
-                    .any(|root| path_starts_with_platform(target, root))
-        })
-        .collect();
+    let active_direct = deduplicate_nested_paths(
+        direct_targets
+            .iter()
+            .map(|target| normalize_path(target))
+            .filter(|target| {
+                fs::symlink_metadata(target).is_ok_and(|meta| meta.file_type().is_dir())
+                    && !engine.is_protected_path(target)
+                    && !is_ignored_path(target, &normalized_ignored)
+                    && !active_roots
+                        .iter()
+                        .any(|root| path_starts_with_platform(target, root))
+            })
+            .collect(),
+    );
 
     on_event(ScanEvent::Started {
         total_targets: active_roots.len() + active_direct.len(),
@@ -576,10 +598,9 @@ pub(crate) fn scan_roots_and_direct_localized(
 
     let skipped_counter = Arc::new(AtomicU64::new(0));
     let scanned_bytes_counter = Arc::new(AtomicU64::new(0));
-    let hardlinks = Arc::new(HardlinkTracker::default());
 
-    let (root_maps, direct_maps) = rayon::join(
-        || -> Vec<HashMap<PathBuf, DirStats>> {
+    let (root_results, direct_results) = rayon::join(
+        || -> Vec<(HashMap<PathBuf, DirStats>, LocalHardlinkTracker)> {
             active_roots
                 .par_iter()
                 .map(|root| {
@@ -589,41 +610,62 @@ pub(crate) fn scan_roots_and_direct_localized(
                         Arc::clone(&normalized_ignored),
                         Arc::clone(&skipped_counter),
                         Arc::clone(&scanned_bytes_counter),
-                        &hardlinks,
                         on_event,
                     )
                 })
                 .collect()
         },
-        || -> Vec<(PathBuf, DirStats)> {
+        || -> Vec<(PathBuf, DirStats, LocalHardlinkTracker)> {
             active_direct
                 .par_iter()
                 .map(|target| {
-                    let stats = scan_direct_target(
+                    let (stats, tracker) = scan_direct_target(
                         engine,
                         target,
                         Arc::clone(&normalized_ignored),
                         Arc::clone(&skipped_counter),
                         Arc::clone(&scanned_bytes_counter),
-                        &hardlinks,
                         on_event,
                     );
-                    (target.clone(), stats)
+                    (target.clone(), stats, tracker)
                 })
                 .collect()
         },
     );
 
     let mut aggregated: HashMap<PathBuf, DirStats> = HashMap::new();
-    for map in root_maps {
+    #[cfg(unix)]
+    let mut global_seen_hardlinks: HashSet<(u64, u64)> = HashSet::new();
+    let mut deduplicated_hardlinks = 0_u64;
+    let mut hardlink_saved_bytes = 0_u64;
+
+    let mut merge_hardlinks =
+        |tracker: LocalHardlinkTracker, aggregated: &mut HashMap<PathBuf, DirStats>| {
+            deduplicated_hardlinks = deduplicated_hardlinks.saturating_add(tracker.dedup_count);
+            hardlink_saved_bytes = hardlink_saved_bytes.saturating_add(tracker.saved_bytes);
+            #[cfg(unix)]
+            for seen in tracker.first_seen {
+                if !global_seen_hardlinks.insert(seen.key) {
+                    deduplicated_hardlinks = deduplicated_hardlinks.saturating_add(1);
+                    hardlink_saved_bytes = hardlink_saved_bytes.saturating_add(seen.size);
+                    if let Some(stats) = aggregated.get_mut(&seen.bucket) {
+                        stats.subtract_file(&seen.bucket, &seen.file_path, seen.size);
+                    }
+                }
+            }
+        };
+
+    for (map, tracker) in root_results {
         for (dir_path, stats) in map {
             aggregated.entry(dir_path).or_default().merge(stats);
         }
+        merge_hardlinks(tracker, &mut aggregated);
     }
-    for (dir_path, stats) in direct_maps {
+    for (dir_path, stats, tracker) in direct_results {
         if stats.size_bytes > 0 {
             aggregated.entry(dir_path).or_default().merge(stats);
         }
+        merge_hardlinks(tracker, &mut aggregated);
     }
 
     let now = SystemTime::now();
@@ -653,8 +695,6 @@ pub(crate) fn scan_roots_and_direct_localized(
             .cmp(&a.size_bytes)
             .then_with(|| a.name.cmp(&b.name))
     });
-
-    let (deduplicated_hardlinks, hardlink_saved_bytes) = hardlinks.stats();
 
     RawScanOutput {
         items,
@@ -922,15 +962,87 @@ pub(crate) fn dir_disk_size(path: &Path) -> u64 {
     total
 }
 
+fn count_if_ignorable_jwalk_err(err: &jwalk::Error, skipped_counter: &AtomicU64) {
+    if err
+        .io_error()
+        .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
+    {
+        skipped_counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+fn should_retain_walk_child<C: jwalk::ClientState>(
+    child_result: &jwalk::Result<jwalk::DirEntry<C>>,
+    engine: &RuleEngine,
+    ignored_paths: &[PathBuf],
+    skipped_counter: &AtomicU64,
+) -> bool {
+    let entry = match child_result {
+        Ok(entry) => entry,
+        Err(err) => {
+            count_if_ignorable_jwalk_err(err, skipped_counter);
+            return false;
+        }
+    };
+    if entry.file_type().is_symlink() {
+        return false;
+    }
+    let entry_path = entry.path();
+    !engine.is_protected_normalized(&entry_path) && !is_ignored_path(&entry_path, ignored_paths)
+}
+
+fn extract_file_metadata<C: jwalk::ClientState>(
+    entry_result: jwalk::Result<jwalk::DirEntry<C>>,
+    skipped_counter: &AtomicU64,
+) -> Option<(jwalk::DirEntry<C>, fs::Metadata)> {
+    let entry = match entry_result {
+        Ok(entry) => entry,
+        Err(err) => {
+            count_if_ignorable_jwalk_err(&err, skipped_counter);
+            return None;
+        }
+    };
+
+    if let Some(ref read_err) = entry.read_children_error {
+        count_if_ignorable_jwalk_err(read_err, skipped_counter);
+    }
+
+    if !entry.file_type().is_file() {
+        return None;
+    }
+
+    match entry.metadata() {
+        Ok(meta) => Some((entry, meta)),
+        Err(err) => {
+            count_if_ignorable_jwalk_err(&err, skipped_counter);
+            None
+        }
+    }
+}
+
+fn emit_scan_progress(
+    path: &Path,
+    home_dir: &Path,
+    added_bytes: u64,
+    scanned_bytes_counter: &AtomicU64,
+    on_event: &(impl Fn(ScanEvent) + Sync),
+) {
+    let total_scanned =
+        scanned_bytes_counter.fetch_add(added_bytes, Ordering::Relaxed) + added_bytes;
+    on_event(ScanEvent::Progress {
+        current_path: sanitize_relative_path(path, home_dir),
+        scanned_bytes: total_scanned,
+    });
+}
+
 fn scan_single_root(
     engine: &RuleEngine,
     root: &Path,
     ignored_paths: Arc<Vec<PathBuf>>,
     skipped_counter: Arc<AtomicU64>,
     scanned_bytes_counter: Arc<AtomicU64>,
-    hardlinks: &HardlinkTracker,
     on_event: &(impl Fn(ScanEvent) + Sync),
-) -> HashMap<PathBuf, DirStats> {
+) -> (HashMap<PathBuf, DirStats>, LocalHardlinkTracker) {
     let engine_ref = engine.clone();
     let skipped_in_walk = Arc::clone(&skipped_counter);
     let root_path = root.to_path_buf();
@@ -949,92 +1061,45 @@ fn scan_single_root(
             let current_bucket = read_dir_state.as_ref();
 
             children.retain_mut(|child_result| {
-                let Ok(entry) = child_result else {
-                    if let Err(err) = child_result {
-                        if err
-                            .io_error()
-                            .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                        {
-                            skipped_in_walk.fetch_add(1, Ordering::Relaxed);
-                        }
+                if !should_retain_walk_child(
+                    child_result,
+                    &engine_ref,
+                    &ignored_paths,
+                    &skipped_in_walk,
+                ) {
+                    return false;
+                }
+                if let Ok(entry) = child_result {
+                    if entry.file_type().is_file() {
+                        let Some(bucket) = current_bucket else {
+                            return false;
+                        };
+                        entry.client_state = Some(Arc::clone(bucket));
                     }
-                    return false;
-                };
-
-                if entry.file_type().is_symlink() {
-                    return false;
                 }
-
-                let entry_path = entry.path();
-                if engine_ref.is_protected_normalized(&entry_path)
-                    || is_ignored_path(&entry_path, &ignored_paths)
-                {
-                    return false;
-                }
-                if entry.file_type().is_file() {
-                    let Some(bucket) = current_bucket else {
-                        return false;
-                    };
-                    entry.client_state = Some(Arc::clone(bucket));
-                }
-
                 true
             });
         });
 
     let mut buckets: HashMap<PathBuf, DirStats> = HashMap::new();
+    let mut hardlinks = LocalHardlinkTracker::default();
     let mut total_root_bytes = 0_u64;
 
     for entry_result in walker {
-        let entry = match entry_result {
-            Ok(entry) => entry,
-            Err(err) => {
-                if err
-                    .io_error()
-                    .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                {
-                    skipped_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-        };
-
-        if let Some(ref read_err) = entry.read_children_error {
-            if read_err
-                .io_error()
-                .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-            {
-                skipped_counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        if !entry.file_type().is_file() {
+        let Some((entry, meta)) = extract_file_metadata(entry_result, &skipped_counter) else {
             continue;
-        }
+        };
 
         let Some(bucket) = entry.client_state.as_ref() else {
             continue;
         };
 
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) => {
-                if err
-                    .io_error()
-                    .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                {
-                    skipped_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-        };
-
         let size = effective_file_size(&meta);
-        if !hardlinks.record_or_skip(&meta, size) {
+        let file_path = entry.path();
+        if !hardlinks.record_or_skip(&meta, bucket.as_path(), &file_path, size) {
             continue;
         }
         let mtime = meta.modified().ok();
-        let file_path = entry.path();
         total_root_bytes = total_root_bytes.saturating_add(size);
 
         if let Some(stats) = buckets.get_mut(bucket.as_path()) {
@@ -1046,14 +1111,15 @@ fn scan_single_root(
         }
     }
 
-    let total_scanned =
-        scanned_bytes_counter.fetch_add(total_root_bytes, Ordering::Relaxed) + total_root_bytes;
-    on_event(ScanEvent::Progress {
-        current_path: sanitize_relative_path(root, engine.home_dir()),
-        scanned_bytes: total_scanned,
-    });
+    emit_scan_progress(
+        root,
+        engine.home_dir(),
+        total_root_bytes,
+        &scanned_bytes_counter,
+        on_event,
+    );
 
-    buckets
+    (buckets, hardlinks)
 }
 
 fn scan_direct_target(
@@ -1062,9 +1128,8 @@ fn scan_direct_target(
     ignored_paths: Arc<Vec<PathBuf>>,
     skipped_counter: Arc<AtomicU64>,
     scanned_bytes_counter: Arc<AtomicU64>,
-    hardlinks: &HardlinkTracker,
     on_event: &(impl Fn(ScanEvent) + Sync),
-) -> DirStats {
+) -> (DirStats, LocalHardlinkTracker) {
     let engine_ref = engine.clone();
     let skipped_in_walk = Arc::clone(&skipped_counter);
 
@@ -1074,84 +1139,39 @@ fn scan_direct_target(
         .skip_hidden(false)
         .process_read_dir(move |_depth, _dir_path, _state, children| {
             children.retain(|child_result| {
-                let Ok(entry) = child_result else {
-                    if let Err(err) = child_result {
-                        if err
-                            .io_error()
-                            .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                        {
-                            skipped_in_walk.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                    return false;
-                };
-
-                if entry.file_type().is_symlink() {
-                    return false;
-                }
-
-                let entry_path = entry.path();
-                !engine_ref.is_protected_normalized(&entry_path)
-                    && !is_ignored_path(&entry_path, &ignored_paths)
+                should_retain_walk_child(
+                    child_result,
+                    &engine_ref,
+                    &ignored_paths,
+                    &skipped_in_walk,
+                )
             });
         });
 
     let mut stats = DirStats::default();
+    let mut hardlinks = LocalHardlinkTracker::default();
     for entry_result in walker {
-        let entry = match entry_result {
-            Ok(entry) => entry,
-            Err(err) => {
-                if err
-                    .io_error()
-                    .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                {
-                    skipped_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
-        };
-
-        if let Some(ref read_err) = entry.read_children_error {
-            if read_err
-                .io_error()
-                .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-            {
-                skipped_counter.fetch_add(1, Ordering::Relaxed);
-            }
-        }
-
-        if !entry.file_type().is_file() {
+        let Some((entry, meta)) = extract_file_metadata(entry_result, &skipped_counter) else {
             continue;
-        }
-
-        let meta = match entry.metadata() {
-            Ok(meta) => meta,
-            Err(err) => {
-                if err
-                    .io_error()
-                    .is_some_and(|io_err| is_ignorable_io_error(io_err.kind()))
-                {
-                    skipped_counter.fetch_add(1, Ordering::Relaxed);
-                }
-                continue;
-            }
         };
 
         let size = effective_file_size(&meta);
-        if !hardlinks.record_or_skip(&meta, size) {
+        let file_path = entry.path();
+        if !hardlinks.record_or_skip(&meta, target, &file_path, size) {
             continue;
         }
-        stats.record_file(target, &entry.path(), size, meta.modified().ok());
+        stats.record_file(target, &file_path, size, meta.modified().ok());
     }
 
-    let total_scanned =
-        scanned_bytes_counter.fetch_add(stats.size_bytes, Ordering::Relaxed) + stats.size_bytes;
-    on_event(ScanEvent::Progress {
-        current_path: sanitize_relative_path(target, engine.home_dir()),
-        scanned_bytes: total_scanned,
-    });
+    emit_scan_progress(
+        target,
+        engine.home_dir(),
+        stats.size_bytes,
+        &scanned_bytes_counter,
+        on_event,
+    );
 
-    stats
+    (stats, hardlinks)
 }
 
 pub(crate) fn orphan_reason(language: AppLanguage) -> &'static str {
@@ -1402,7 +1422,8 @@ pub(crate) fn compute_cleanable_bytes(
         .iter()
         .filter(|sub| sub.safe_to_clean)
         .map(|sub| sub.size_bytes)
-        .sum()
+        .fold(0_u64, u64::saturating_add)
+        .min(total_bytes)
 }
 
 pub(crate) fn summarize_unknown_subitems(
@@ -1847,6 +1868,139 @@ mod tests {
         let summary = summarize_raw(output, false);
         assert_eq!(summary.deduplicated_hardlinks, 1);
         assert_eq!(summary.hardlink_saved_bytes, expected_size);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_deduplication_deduplicates_across_parallel_workers() {
+        let root = unique_temp_dir("hardlink_cross_worker");
+        let cache_dir = root.join("Library/Caches/CrossWorkerApp");
+        let npm_dir = root.join(".npm");
+        fs::create_dir_all(&cache_dir).expect("create cache dir");
+        fs::create_dir_all(&npm_dir).expect("create npm dir");
+
+        let original = cache_dir.join("shared.bin");
+        let cross_link = npm_dir.join("shared_link.bin");
+        fs::write(&original, vec![9_u8; 2 * 1024 * 1024]).expect("write shared blob");
+        fs::hard_link(&original, &cross_link).expect("create cross-root hardlink");
+        let expected_size = effective_file_size(&fs::metadata(&original).expect("meta"));
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let output = scan_with_engine(&engine, 1, &|_| {});
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(output.deduplicated_hardlinks, 1);
+        assert_eq!(output.hardlink_saved_bytes, expected_size);
+        let total_reported: u64 = output.items.iter().map(|item| item.size_bytes).sum();
+        assert_eq!(total_reported, expected_size);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hardlink_cross_worker_keeps_subitems_and_safe_bytes_within_totals() {
+        let root = unique_temp_dir("hardlink_subitem_bounds");
+        let cache_dir = root.join("Library/Caches/AlphaCache");
+        let app_cache_sub = root.join("Library/Application Support/UnknownApp/Cache");
+        let app_data_sub = root.join("Library/Application Support/UnknownApp/data");
+        for dir in [&cache_dir, &app_cache_sub, &app_data_sub] {
+            fs::create_dir_all(dir).expect("create dir");
+        }
+
+        let shared_orig = cache_dir.join("shared.bin");
+        let shared_link = app_cache_sub.join("shared_link.bin");
+        let keep_file = app_data_sub.join("keep.dat");
+        fs::write(&shared_orig, vec![5_u8; 4 * 1024 * 1024]).expect("write shared");
+        fs::hard_link(&shared_orig, &shared_link).expect("create cross-worker hardlink");
+        fs::write(&keep_file, vec![3_u8; 2 * 1024 * 1024]).expect("write keep");
+
+        let shared_size = effective_file_size(&fs::metadata(&shared_orig).expect("meta shared"));
+        let keep_size = effective_file_size(&fs::metadata(&keep_file).expect("meta keep"));
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let output = scan_with_engine(&engine, 1, &|_| {});
+        let _ = fs::remove_dir_all(&root);
+
+        assert_eq!(output.deduplicated_hardlinks, 1);
+        assert_eq!(output.hardlink_saved_bytes, shared_size);
+
+        let unknown = output
+            .items
+            .iter()
+            .find(|item| item.name == "UnknownApp")
+            .expect("UnknownApp item present");
+        assert_eq!(unknown.size_bytes, keep_size);
+        assert_eq!(unknown.file_count, 1);
+        for sub in &unknown.subitems {
+            assert!(
+                sub.size_bytes <= unknown.size_bytes,
+                "subitem {} ({}) must not exceed item size ({})",
+                sub.name,
+                sub.size_bytes,
+                unknown.size_bytes
+            );
+        }
+        assert!(
+            unknown.cleanable_bytes <= unknown.size_bytes,
+            "cleanable_bytes ({}) must not exceed item size ({})",
+            unknown.cleanable_bytes,
+            unknown.size_bytes
+        );
+        assert!(
+            unknown.top_extensions.iter().all(|ext| ext.ext != ".bin"),
+            "deduplicated .bin extension should be decremented out of top_extensions"
+        );
+
+        let summary = summarize_raw(output, false);
+        assert!(
+            summary.safe_bytes <= summary.total_bytes,
+            "safe_bytes ({}) must not exceed total_bytes ({})",
+            summary.safe_bytes,
+            summary.total_bytes
+        );
+    }
+
+    #[test]
+    fn overlapping_roots_and_direct_targets_are_deduplicated() {
+        let root = unique_temp_dir("overlap_roots");
+        let nested_root_app = root.join("Library/Caches/Nested/DeepApp");
+        let direct_parent = root.join(".npm");
+        let direct_nested = direct_parent.join("_cacache");
+        fs::create_dir_all(&nested_root_app).expect("create nested root app");
+        fs::create_dir_all(&direct_nested).expect("create nested direct");
+
+        let f1 = nested_root_app.join("a.bin");
+        let f2 = direct_nested.join("b.bin");
+        fs::write(&f1, vec![1_u8; 2 * 1024 * 1024]).expect("write f1");
+        fs::write(&f2, vec![2_u8; 2 * 1024 * 1024]).expect("write f2");
+        let s1 = effective_file_size(&fs::metadata(&f1).expect("meta f1"));
+        let s2 = effective_file_size(&fs::metadata(&f2).expect("meta f2"));
+
+        let engine =
+            RuleEngine::from_toml_str(include_str!("../rules/known.toml"), &root).expect("parse");
+        let orphans = InstalledAppsIndex::default();
+        let output = scan_roots_and_direct_localized(
+            &engine,
+            &[
+                root.join("Library/Caches/Nested"),
+                root.join("Library/Caches"),
+            ],
+            &[direct_nested, direct_parent],
+            &[],
+            1,
+            AppLanguage::En,
+            &orphans,
+            &|_| {},
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        let total: u64 = output.items.iter().map(|i| i.size_bytes).sum();
+        assert_eq!(
+            total,
+            s1 + s2,
+            "overlapping roots/directs must not double-count"
+        );
     }
 
     #[test]

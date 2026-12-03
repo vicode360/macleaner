@@ -1,0 +1,261 @@
+/* ==========================================================================
+   Developer Tools Subview — Native macOS Sequoia Inset Grouped List
+   ========================================================================== */
+
+.dev-subview-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  flex-shrink: 0;
+  padding-bottom: 8px;
+  border-bottom: 0.5px solid var(--separator);
+}
+
+.dev-back-btn {
+  padding: 2px 7px 2px var(--sp-1);
+  gap: 2px;
+  color: var(--accent-text);
+  font-weight: 500;
+}
+
+.dev-subview-mount {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-2);
+  overflow: hidden;
+}
+
+.dev-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dev-subnav {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-capsule);
+  background: var(--segment-track);
+  border: 0.5px solid var(--glass-border);
+  flex: 1;
+  min-width: 0;
+}
+
+.dev-subpill {
+  min-width: 0;
+  padding: 3px var(--sp-1);
+  border-radius: var(--r-capsule);
+  background: transparent;
+  color: var(--label-secondary);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dev-subpill:hover {
+  background: transparent;
+  color: var(--label);
+}
+
+.dev-subpill.is-active {
+  background: var(--segment-thumb);
+  color: var(--label);
+  box-shadow: var(--control-shadow);
+}
+
+.dev-subpill.is-active:hover {
+  background: var(--segment-thumb);
+  color: var(--label);
+}
+
+.dev-body {
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+}
+
+.dev-compact-panel {
+  padding: 9px var(--row-px);
+  gap: 7px;
+}
+
+.dev-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--sp-1);
+  flex-shrink: 0;
+}
+
+.dev-roots-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.dev-root-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--sp-1);
+  max-width: 100%;
+  padding: 2px 6px;
+  border-radius: var(--r-control);
+  background: var(--well-bg);
+  box-shadow: inset 0 0 0 0.5px var(--group-edge);
+  font-size: var(--text-footnote);
+  color: var(--label);
+}
+
+.dev-root-path {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 225px;
+}
+
+.dev-chip-remove {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 15px;
+  height: 15px;
+  border: 0;
+  border-radius: var(--r-xs);
+  background: transparent;
+  color: var(--label-secondary);
+  flex-shrink: 0;
+  transition:
+    background-color var(--dur-fast) var(--ease-out),
+    color var(--dur-fast) var(--ease-out);
+}
+
+.dev-chip-remove:hover:not(:disabled) {
+  background: var(--fill-quaternary);
+  color: var(--label);
+}
+
+.dev-chip-remove:disabled {
+  opacity: 0.45;
+}
+
+.dev-summary-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--sp-2);
+  padding: 0 var(--sp-1);
+}
+
+.dev-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-surface);
+  backdrop-filter: blur(20px) saturate(160%);
+  -webkit-backdrop-filter: blur(20px) saturate(160%);
+  border: 0.5px solid var(--glass-border);
+  border-radius: var(--r-group);
+  box-shadow: inset 0 0.5px 0 var(--glass-specular-top);
+  overflow: hidden;
+  flex-shrink: 0;
+}
+
+.dev-sublist {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.dev-eco-badge {
+  display: inline-flex;
+  align-items: center;
+  font-size: var(--text-caption);
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: var(--r-xs);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dev-age-chip {
+  font-size: var(--text-caption);
+  font-weight: 500;
+  color: var(--label-secondary);
+  background: var(--well-bg);
+  padding: 1px 5px;
+  border-radius: var(--r-xs);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dev-artifacts-list {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 2px;
+}
+
+.dev-artifact-row {
+  display: flex;
+  flex-direction: column;
+  gap: var(--sp-1);
+  padding: 6px var(--sp-2);
+  border-radius: var(--r-control);
+  background: var(--well-bg);
+}
+
+.dev-card-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.dev-readonly-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  width: 100%;
+}
+
+.dev-preview-box {
+  max-height: 116px;
+  overflow: auto;
+  padding: 6px var(--sp-2);
+  border-radius: var(--r-control);
+  background: var(--well-bg);
+  box-shadow: inset 0 0 0 0.5px var(--group-edge);
+  font-family: var(--font-mono);
+  font-size: var(--text-caption);
+  line-height: 1.45;
+  color: var(--label-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
+.dev-brew-autoremove {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: var(--sp-2);
+  border-top: 0.5px solid var(--separator);
+}
+
+.dev-path-hint {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
