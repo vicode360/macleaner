@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Macleaner is now part of [Atlas for macOS](https://github.com/vicode360/atlas-disk/tree/main/macos).** The menu bar tools and the interactive disk map now ship together. See the [builds](https://github.com/vicode360/atlas-disk/actions/workflows/macos.yml) or [report an issue in Atlas](https://github.com/vicode360/atlas-disk/issues).
+>
+> This repository preserves previous releases and their documentation. The instructions below apply to the legacy standalone app.
+
 # Macleaner
 
 A lightweight, native macOS menu bar utility to inspect and safely reclaim **System Data**, developer caches, and bloated application directories without permanently deleting files.
